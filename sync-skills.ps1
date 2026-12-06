@@ -60,6 +60,7 @@ try {
             foreach ($item in $group.Group) {
                 $failed += "$($item.name) ($repoUrl)"
             }
+            $global:LASTEXITCODE = 0
             continue
         }
 
@@ -90,6 +91,7 @@ try {
                 Write-Host "  [ERROR] Robocopy failed for $($item.name) (exit $LASTEXITCODE)" -ForegroundColor Red
                 $failed += "$($item.name) (copy error)"
             } else {
+                $global:LASTEXITCODE = 0
                 Write-Host "  [OK] Synced $($item.name) -> $($item.local)" -ForegroundColor Green
                 $updated += $item.name
             }
@@ -122,3 +124,5 @@ if ($failed.Count -gt 0) {
     $failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
+
+exit 0
