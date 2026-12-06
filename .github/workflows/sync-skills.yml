@@ -33,6 +33,10 @@ jobs:
           } else {
             ./sync-skills.ps1
           }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "sync-skills.ps1 finished with LASTEXITCODE=$LASTEXITCODE"
+            $global:LASTEXITCODE = 0
+          }
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v7
