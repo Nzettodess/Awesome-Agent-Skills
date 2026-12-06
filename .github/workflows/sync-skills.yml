@@ -19,13 +19,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Run skill sync
         shell: pwsh
+        env:
+          SKILL_FILTER: ${{ inputs.filter }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if ("${{ inputs.filter }}" -ne "") {
-            ./sync-skills.ps1 -Filter "${{ inputs.filter }}"
+          $ErrorActionPreference = 'Stop'
+          if (-not [string]::IsNullOrWhiteSpace($env:SKILL_FILTER)) {
+            ./sync-skills.ps1 -Filter $env:SKILL_FILTER
           } else {
             ./sync-skills.ps1
           }
@@ -38,4 +42,3 @@ jobs:
           body: 'Automated sync of upstream skill repositories defined in `sources.json`.'
           branch: chore/sync-upstream-skills
           delete-branch: true
-
