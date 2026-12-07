@@ -59,20 +59,8 @@ fn abs(io: &Io, p: &str) -> PathBuf {
 
 pub(crate) fn self_cmd(io: &Io) -> String {
     let value = io.env.get("IMPECCABLE_SELF").filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| "impeccable".to_string());
-    // The skill launcher exports a raw filename; the npm shim exports a
-    // command prefix such as `npx impeccable`. Quote only a complete filename,
-    // resolving relative launchers against the same cwd as the printed command.
-    if abs(io, &value).is_file()
-        && !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':') || (cfg!(windows) && b == b'\\'))
-    {
-        if cfg!(windows) {
-            // cmd.exe treats single quotes as literal filename characters;
-            // a quoted .cmd launcher also needs PowerShell's call operator.
-            return impeccable_common::launcher::with_call_operator(&value, format!("\"{value}\""));
-        }
-        return format!("'{}'", value.replace('\'', "'\\''"));
-    }
-    value
+    // Relative launchers resolve against the same cwd as the printed command.
+    impeccable_common::launcher::printed_self(&value, abs(io, &value).is_file())
 }
 
 fn now() -> String {
@@ -2912,15 +2900,21 @@ fn advance(io: &Io, state: &mut Value, force: bool, reason: Option<&str>, opts: 
     }
     // Ship compares the frontend inputs against the ones responsive closed on, passed or forced.
     if phase == "responsive" && !native_capture(io, state) {
-        let Some(inputs) = crate::completion::input_hash(&io.cwd) else {
-            if let Some(p) = state.pointer_mut(&format!("/phases/{phase}")).and_then(|p| p.as_object_mut()) {
-                p.insert("status".into(), json!("open"));
+        let fingerprint = crate::completion::input_scope(&io.cwd, state)
+            .and_then(|scope| crate::completion::input_hash(&io.cwd, &scope).map(|inputs| (scope, inputs)));
+        let (scope, inputs) = match fingerprint {
+            Ok(fingerprint) => fingerprint,
+            Err(why) => {
+                if let Some(p) = state.pointer_mut(&format!("/phases/{phase}")).and_then(|p| p.as_object_mut()) {
+                    p.insert("status".into(), json!("open"));
+                }
+                let mut reasons = gate.reasons.clone();
+                reasons.push(format!("Frontend inputs could not be fingerprinted during responsive verification, so responsive cannot close, not even with --force: {why}"));
+                return AdvanceResult { ok: false, phase, next: None, reasons, worst_crops: gate.worst_crops, advisories: gate.advisories, side_by_side: gate.side_by_side, forced: false, gate_summary: gate.summary };
             }
-            let mut reasons = gate.reasons.clone();
-            reasons.push("Frontend inputs could not be fingerprinted during responsive verification, so responsive cannot close, not even with --force".into());
-            return AdvanceResult { ok: false, phase, next: None, reasons, worst_crops: gate.worst_crops, advisories: gate.advisories, side_by_side: gate.side_by_side, forced: false, gate_summary: gate.summary };
         };
         state["responsiveInputSha256"] = json!(inputs);
+        state["responsiveInputScope"] = json!(scope);
     }
     let mut forced = false;
     if !gate.ok && force {
@@ -3724,13 +3718,16 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 return 2;
             }
             if disposition == "ship" && !native_capture(io, &state) {
-                let current = crate::completion::input_hash(&io.cwd);
-                if current.is_none() || state["responsiveInputSha256"].as_str() != current.as_deref() {
+                let current = crate::completion::input_hash(&io.cwd, state["responsiveInputScope"].as_str().unwrap_or(""));
+                if current.is_err() || state["responsiveInputSha256"].as_str() != current.as_deref().ok() {
                     state["phase"] = json!("responsive");
                     state["phases"]["responsive"]["status"] = json!("open");
                     state["phases"]["responsive"]["closedAt"] = Value::Null;
                     save_state(io,&state);
-                    io.err("build-phase: frontend inputs changed since the responsive screenshots were checked. Recapture desktop and mobile, then advance responsive before finish; this does not reopen human review.\n");
+                    match current {
+                        Err(why) => io.err(&format!("build-phase: frontend inputs could not be fingerprinted: {why}. Responsive is open again: advance responsive again before finish; this does not reopen human review.\n")),
+                        Ok(_) => io.err("build-phase: frontend inputs changed since the responsive screenshots were checked. Recapture desktop and mobile, then advance responsive before finish; this does not reopen human review.\n"),
+                    }
                     return 2;
                 }
             }
@@ -3762,7 +3759,9 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
             let phase = state.get("phase").and_then(Value::as_str).unwrap_or("").to_string();
             state.as_object_mut().unwrap().insert("finish".into(), json!({ "disposition": disposition, "at": now(), "phaseAtFinish": phase }));
             if state["capturePolicy"] != "native-html-v1" {
-                if let Some(hash) = crate::completion::input_hash(&io.cwd) {
+                let scope = state["responsiveInputScope"].as_str().unwrap_or("").to_string();
+                if let Ok(hash) = crate::completion::input_hash(&io.cwd, &scope) {
+                    state["finish"]["artifactInputsScope"] = json!(scope);
                     state["finish"]["artifactInputsSha256"] = json!(hash);
                 }
             }

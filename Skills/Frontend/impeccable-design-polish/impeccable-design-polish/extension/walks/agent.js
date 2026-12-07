@@ -10,10 +10,15 @@
 // controlled at the agent (the decider, 15 Nov). What stays out of reach whatever the agent asks: our own pages
 // (guard.js `isOwnPage`), other tabs, other origins' top documents, password, card and one-time-code keys
 // (driver.js `typable`), a secret field in any picture, scripts of its own (no `evaluate`, no `cdp`), files, and
-// downloads. The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
+// downloads. `browser_look align` and `view` only read, and only the agent's own tab: align measures a capture under
+// the detector's caps (30,000 elements, 48 MB) and labels findings by aria-label, alt or text, never a field's value;
+// its icon pixels are read from images already drawn, a cross-origin one refusing the read; a view is drawn over the
+// agent's own covered screenshot, never Chrome's capture of the tab in front.
+// The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
 // closing, `browser_end`, the agent going away, the host going away, ten minutes idle, or an hour in all.
 import { AGENT, DEVICES, ops, stopOpening, walk, hooks } from './driver.js';
 import { askSite } from './control.js';
+import { sync as rulesNow } from './net-hold.js';
 import { isConsentPage, isOwnPage, webOrigin } from './guard.js';
 import { current, dispatch, onView } from './store.js';
 import { isLive } from './view.js';
@@ -28,6 +33,10 @@ const LOAD_MS = 30_000;
 /** What one answer may carry back: every listed byte costs the agent's every turn. */
 const TREE_CHARS = 12_000;
 const FILM_FRAMES = 6;
+const ALIGN_FINDINGS = 20;
+/** The most characters of one string in a finding, and of the findings in all. */
+const ALIGN_CHARS = 160;
+const ALIGN_BUDGET = 8_000;
 
 /** The relay's port, while Chrome keeps the host running. */
 let port = null;
@@ -77,7 +86,9 @@ async function alwaysSites() {
 async function mayUse(origin) {
   if (session.allowed.includes(origin)) return allow(origin);
   if (!askNext && (await alwaysSites()).includes(origin)) return allow(origin);
-  const said = await askSite(new URL(origin).host);
+  const host = new URL(origin).host;
+  const stopNotice = notice(host);
+  const said = await askSite(host).finally(stopNotice);
   if (said === 'once' || said === 'always') askNext = false;
   if (said === 'always') await chrome.storage.local.set({ [SITES_KEY]: [...new Set([...(await alwaysSites()), origin])] });
   if (said !== 'once' && said !== 'always') return false;
@@ -157,7 +168,7 @@ const hostPath = (url) => { try { const u = new URL(url); return `${u.host}${u.p
 async function open(url) {
   const origin = webOrigin(url);
   if (!origin) return refused('Only http and https addresses open.');
-  if (isOwnPage(url)) return refused('Impeccable’s own pages don’t open for agents.');
+  if (isOwnPage(url, true)) return refused('Impeccable’s own pages don’t open for agents.');
   if (isConsentPage(url)) return refused(CONSENT_LINE);
   if (walk?.agent) return go(url);
   if (isLive(current())) return refused('A journey is using the browser right now. Try again when it has finished.');
@@ -187,6 +198,24 @@ function endWaiting() {
   leavePanel();
 }
 
+/** The notice, and the icon's mark, while a site question waits: an agent asks while the person is elsewhere. */
+const NOTICE = 'impeccable-agent-site';
+function notice(host) {
+  void Promise.resolve(chrome.notifications?.create(NOTICE, { type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon-128.png'), requireInteraction: true,
+    title: COPY.yourAgent.notice(session?.name, host), message: COPY.yourAgent.noticeHow })).catch(() => undefined);
+  void Promise.resolve(chrome.action.setBadgeText({ text: '?' })).catch(() => undefined);
+  return () => {
+    void Promise.resolve(chrome.notifications?.clear(NOTICE)).catch(() => undefined);
+    void Promise.resolve(chrome.action.setBadgeText({ text: '' })).catch(() => undefined);
+  };
+}
+// The person's click on the notice is their press: the side panel opens where the agent works, with the question.
+chrome.notifications?.onClicked.addListener((id) => {
+  if (id !== NOTICE) return;
+  void chrome.windows?.getLastFocused?.().then((w) => chrome.sidePanel.open({ windowId: panelBefore?.windowId ?? w.id })).catch(() => undefined);
+  void Promise.resolve(chrome.notifications.clear(NOTICE)).catch(() => undefined);
+});
+
 /** At the session's start: was the side panel open? If not, it opens for the run (where Chrome lets it). */
 async function notePanel() {
   if (panelBefore) return;
@@ -213,9 +242,11 @@ function leavePanel() {
 async function go(url) {
   const origin = webOrigin(url);
   if (!origin) return refused('Only http and https addresses open.');
-  if (isOwnPage(url)) return refused('Impeccable’s own pages don’t open for agents.');
+  if (isOwnPage(url, true)) return refused('Impeccable’s own pages don’t open for agents.');
   if (isConsentPage(url)) return refused(CONSENT_LINE);
   if (!(await mayUse(origin))) return refused(`The person didn’t allow ${new URL(origin).host}.`);
+  // Chrome's own rules for the newly allowed site are up before the tab goes there (net-hold.js).
+  await rulesNow();
   await ops.goto({ url, waitUntil: 'load', timeout: LOAD_MS });
   logged(COPY.yourAgent.opened(hostPath(url)));
   return page();
@@ -289,7 +320,43 @@ async function look(args) {
     return value ? text(JSON.stringify(value)) : refused('Nothing is at that point.');
   }
   if (kind === 'filmstrip') return filmstrip(Math.min(5, Math.max(0.5, Number(args.seconds) || 2)));
+  // Both through the driver's `measure`, behind the pause's barrier and its page checks, as every look is.
+  if (kind === 'align') return text(JSON.stringify(alignAnswer((await ops.measure({ what: 'align' })).value)));
+  if (kind === 'view') {
+    const name = String(args.view ?? '');
+    if (!VIEWS.includes(name)) return refused(`view needs a view: ${VIEWS.join(', ')}.`);
+    return image((await ops.measure({ what: 'view', view: name })).value.data, 'image/jpeg');
+  }
   return refused(`browser_look has no kind ${String(kind).slice(0, 30)}.`);
+}
+
+/** The views `browser_look view` draws: the CLI's `shot --view`, but for gray and mirror, which stay the CLI's alone (REN-2750). */
+const VIEWS = ['squint', 'notan', 'weight', 'guides', 'boxes', 'gaps'];
+/**
+ * The align Measurement as the agent reads it: the CLI's `measure align --json` keys, each finding's element, the edge
+ * that's off by how many px and which way, what it should meet and why; no crops, marks or boxes. The first
+ * ALIGN_FINDINGS within ALIGN_BUDGET characters, then how many more of each check.
+ */
+export function alignAnswer(m) {
+  const findings = Array.isArray(m?.findings) ? m.findings : [];
+  // Every string bounded, and the whole: a page's ids and classes are its own, however long.
+  const clip = (s) => (typeof s === 'string' && s.length > ALIGN_CHARS ? `${s.slice(0, ALIGN_CHARS - 1)}…` : s);
+  // A selector is never cut: a cut one names nothing. A finding whose selector is too long is counted instead.
+  const who = (s) => (s ? { selector: s.selector, label: clip(s.label) } : undefined);
+  const whole = (f) => [f.subject, f.anchor].every((x) => !x || typeof x.selector !== 'string' || x.selector.length <= ALIGN_CHARS);
+  const shown = [];
+  let size = 0;
+  const more = {};
+  for (const f of findings) {
+    // The CLI's `fix` names the subject's selector again: only how far and which way.
+    const one = {
+      check: clip(f.check), summary: clip(f.summary), ...(f.fix ? { fix: { px: f.fix.px, direction: clip(f.fix.direction) } } : { measure: { value: f.measure?.value, unit: clip(f.measure?.unit) } }),
+      subject: who(f.subject), anchor: who(f.anchor), why: clip(f.why),
+    };
+    const cost = JSON.stringify(one).length;
+    if (whole(f) && shown.length < ALIGN_FINDINGS && size + cost <= ALIGN_BUDGET) { shown.push(one); size += cost; } else more[clip(f.check)] = (more[clip(f.check)] ?? 0) + 1;
+  }
+  return { schema: m?.schema, instrument: 'align', findings: shown, ...(Object.keys(more).length ? { more } : {}) };
 }
 
 /** A motion filmstrip: stills across `seconds`, as one contact sheet of three by two, oldest first. */
