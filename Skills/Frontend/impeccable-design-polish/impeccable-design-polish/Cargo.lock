@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "impeccable-account",
@@ -537,26 +537,30 @@ dependencies = [
  "impeccable-context",
  "impeccable-core",
  "impeccable-detect",
+ "impeccable-distill",
  "impeccable-foundations-scan",
  "impeccable-hook",
  "impeccable-html",
  "impeccable-live",
  "impeccable-mcp",
+ "impeccable-shot",
  "impeccable-skills",
  "libc",
  "regex",
  "ring",
+ "rustls",
  "semver",
  "serde_json",
  "sha2",
  "toml_edit",
  "ureq",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "impeccable-account"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "impeccable-common",
@@ -573,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-agents"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-common",
  "serde",
@@ -584,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-browser"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "image",
@@ -602,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-bundle"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "impeccable-core",
@@ -611,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-common"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -621,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-comp"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "image",
  "once_cell",
@@ -633,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-comp-verbs"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "image",
  "impeccable-common",
@@ -649,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-context"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "flate2",
  "impeccable-common",
@@ -671,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-core"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "cssparser",
  "impeccable-core",
@@ -684,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-detect"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-common",
  "impeccable-core",
@@ -695,8 +699,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "impeccable-distill"
+version = "0.1.35"
+dependencies = [
+ "ego-tree",
+ "impeccable-common",
+ "impeccable-core",
+ "impeccable-detect",
+ "impeccable-html",
+ "once_cell",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "impeccable-foundation"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "cssparser",
  "once_cell",
@@ -709,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-foundations-scan"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-html",
  "regex",
@@ -719,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-hook"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-common",
  "impeccable-comp-verbs",
@@ -735,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-html"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "cssparser",
@@ -758,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "impeccable-live"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "getrandom 0.2.17",
  "impeccable-common",
@@ -777,11 +796,12 @@ dependencies = [
 
 [[package]]
 name = "impeccable-mcp"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "base64",
  "impeccable-account",
  "impeccable-common",
+ "libc",
  "ring",
  "serde_json",
  "sha2",
@@ -790,8 +810,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "impeccable-shot"
+version = "0.1.35"
+dependencies = [
+ "impeccable-comp",
+ "impeccable-core",
+]
+
+[[package]]
 name = "impeccable-skills"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-common",
  "impeccable-context",
@@ -810,11 +838,13 @@ dependencies = [
 
 [[package]]
 name = "impeccable-wasm"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
+ "impeccable-comp",
  "impeccable-core",
  "impeccable-detect",
  "impeccable-html",
+ "impeccable-shot",
  "impeccable-wasm",
  "serde_json",
  "wasm-bindgen",
@@ -1942,7 +1972,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.27"
+version = "0.1.35"
 dependencies = [
  "impeccable-bundle",
 ]

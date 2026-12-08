@@ -4,7 +4,7 @@
 [![Sync Upstream Skills](https://github.com/Nzettodess/Awesome-Agent-Skills/actions/workflows/sync-skills.yml/badge.svg)](https://github.com/Nzettodess/Awesome-Agent-Skills/actions/workflows/sync-skills.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **Last Updated:** 2026-11-25 04:15 (UTC+08:00)
+> **Last Updated:** 2026-12-07 15:27 (UTC+00:00)
 
 A personal library of `SKILL.md` instructions, scripts, and references for AI coding agents. Upstream repos sync via [`sources.json`](sources.json) and [`sync-skills.ps1`](sync-skills.ps1); custom skills live alongside them.
 

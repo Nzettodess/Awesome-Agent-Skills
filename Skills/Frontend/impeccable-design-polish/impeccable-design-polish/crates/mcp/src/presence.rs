@@ -15,12 +15,17 @@ use std::path::{Path, PathBuf};
 const HARNESSES: &[(&str, &str)] = &[
     ("claude", "claude-code"),
     ("codex", "codex"),
+    ("copilot", "copilot"),
     ("pi", "pi"),
     ("cursor-agent", "cursor"),
     ("antigravity", "antigravity"),
     ("gemini", "gemini-cli"),
     ("opencode", "opencode"),
 ];
+/// The harnesses presence can see running, as (executable, harness): for `impeccable harnesses --catalog` (REN-3043).
+pub fn harnesses_seen() -> &'static [(&'static str, &'static str)] {
+    HARNESSES
+}
 /// Programs between a harness and its MCP server (`npx impeccable mcp`, a shell): skipped to find the harness.
 const LAUNCHERS: &[&str] = &["node", "npm", "npx", "sh", "bash", "zsh", "dash", "impeccable", "env", "bun", "bunx"];
 
@@ -69,6 +74,11 @@ fn base(arg: &str) -> &str {
     arg.rsplit(['/', '\\']).next().unwrap_or(arg)
 }
 
+/// The harness a process is (presence's names), for the inbox claim.
+pub fn harness_name(p: &Proc) -> Option<&'static str> {
+    harness_of(p)
+}
+
 /// The harness a process is, from its program or (for `node <script>`) its script.
 fn harness_of(p: &Proc) -> Option<&'static str> {
     let program = base(p.args.first()?);
@@ -90,7 +100,7 @@ pub fn harness_process(procs: &HashMap<u32, Proc>, pid: u32) -> Option<&Proc> {
 
 /// The session's name as the harness was started with it (Claude Code's `--name` / `-n`).
 /// `ps` gives the arguments split at spaces, so a quoted name reads as the words up to the next option.
-fn session_name(p: &Proc) -> Option<String> {
+pub fn session_name(p: &Proc) -> Option<String> {
     let at = p.args.iter().position(|a| a == "--name" || a == "-n")?;
     let words: Vec<&str> = p.args[at + 1..].iter().map(String::as_str).take_while(|w| !w.starts_with('-')).collect();
     clean(&words.join(" "))
@@ -253,11 +263,26 @@ pub fn agents(dir: Option<&Path>, procs: impl FnOnce() -> HashMap<u32, Proc>) ->
     out
 }
 
-/// `impeccable agents running [--json]`.
+/// `impeccable agents running [--json] [--url <local page>]`. With `--url`, the sessions working on that page and the
+/// one it belongs to ([`crate::page_agent`]).
 pub fn run(args: &[String], io: &mut Io) -> i32 {
+    let usage = |io: &mut Io| {
+        let _ = writeln!(io.stderr, "Usage: impeccable agents running [--json] [--url <local page>]");
+        2
+    };
+    if let Some(at) = args.iter().position(|a| a == "--url") {
+        let (Some(url), true) = (args.get(at + 1), args.iter().enumerate().all(|(i, a)| a == "--json" || i == at || i == at + 1)) else {
+            return usage(io);
+        };
+        let Some(found) = crate::page_agent::resolve(url, &io.env) else {
+            let _ = writeln!(io.stderr, "Not a page on this machine: {url}");
+            return 2;
+        };
+        let _ = writeln!(io.stdout, "{found}");
+        return 0;
+    }
     if args.iter().any(|a| a != "--json") {
-        let _ = writeln!(io.stderr, "Usage: impeccable agents running [--json]");
-        return 2;
+        return usage(io);
     }
     let list = agents(dir(&io.env).as_deref(), snapshot);
     if args.iter().any(|a| a == "--json") {

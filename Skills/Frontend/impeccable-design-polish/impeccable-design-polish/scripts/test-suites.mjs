@@ -81,6 +81,14 @@ export const SUITES = {
           'tests/check-loop-release.test.mjs',
           'tests/launcher-download.test.mjs',
           'tests/publish-platform-packages.test.mjs',
+          'tests/try-branch.test.mjs',
+          'tests/release-gates.test.mjs',
+          'tests/release-publish-engine.test.mjs',
+          'tests/release-publish-skill.test.mjs',
+          'tests/archive-patch.test.mjs',
+          'tests/release-pro.test.mjs',
+          'tests/release-finish.test.mjs',
+          'tests/release-promote.test.mjs',
           'tests/github-sheriff.test.mjs',
           'tests/hook-build.test.mjs',
           'tests/hook-build-windows.test.mjs',
@@ -125,13 +133,13 @@ export const SUITES = {
     ],
   },
   detector: {
-    description: 'Extension packaging, DevTools report and walk checks (the rule logic itself is covered by the crate tests and the oracle).',
+    description: 'Extension packaging, detector, report and walk checks (the rule logic itself is covered by the crate tests and the oracle).',
     triggers: [
       ...COMMON_INFRA_PATTERNS,
-      /^extension\/(account|background|content|detector|devtools|fonts|offscreen|popup|shared|walks|manifest\.json)/,
+      /^extension\/(account|background|content|detector|fonts|offscreen|popup|shared|walks|manifest\.json)/,
       /^scripts\/build-extension\.js$/,
       /^scripts\/lib\/extension-manifests\.js$/,
-      /^tests\/extension-(account|build|devtools|report|popup|walks)\.test\.mjs$/,
+      /^tests\/extension-(account|build|report|popup|walks|live|loop|agent)\.test\.mjs$/,
       /^browser-bundle\//,
       // Everything `cargo xtask bundle` reads: the rules and the registry
       // rows (core, foundation), the wasm module (wasm), the assembly and the
@@ -146,7 +154,7 @@ export const SUITES = {
     commands: [
       {
         runner: 'node',
-        files: ['tests/extension-build.test.mjs', 'tests/extension-devtools.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs', 'tests/extension-walks.test.mjs', 'tests/extension-account.test.mjs', 'tests/extension-agent.test.mjs'],
+        files: ['tests/extension-build.test.mjs', 'tests/extension-report.test.mjs', 'tests/extension-popup.test.mjs', 'tests/extension-walks.test.mjs', 'tests/extension-account.test.mjs', 'tests/extension-agent.test.mjs', 'tests/extension-live.test.mjs', 'tests/extension-loop.test.mjs'],
       },
     ],
   },
@@ -261,7 +269,7 @@ export const SUITES = {
       /^tests\/new-work-e2e(\.test\.mjs|\/)/,
       /^tests\/review-theme\.test\.mjs$/,
       /^ui\/component-review\//,
-      /^crates\/context\/src\/(question_page|serve_question)\.rs$/,
+      /^crates\/context\/src\/(question_page\.(rs|html)|serve_question\.rs)$/,
       /^crates\/context\/src\/component_review\/server\.rs$/,
     ],
     commands: [
