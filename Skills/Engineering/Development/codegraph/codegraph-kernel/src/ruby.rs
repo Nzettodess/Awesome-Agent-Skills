@@ -35,10 +35,11 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use crate::tree::{Node, Parser};
+use crate::tree::{Node, Parser, Tree};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -114,6 +115,190 @@ struct Scope {
 }
 
 #[derive(Default)]
+struct BlockParameters<'t> {
+    active: HashMap<&'t str, usize>,
+    bindings: Vec<&'t str>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ParameterNode {
+    #[default]
+    Other,
+    List,
+    Parameter,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BindingVisit {
+    parameter_node: ParameterNode,
+    fresh_scope: bool,
+}
+
+struct ChildBindings<'t> {
+    block: Option<Node<'t>>,
+    children_are_parameters: bool,
+    method: bool,
+    scope_body: Option<Node<'t>>,
+}
+
+impl<'t> ChildBindings<'t> {
+    fn visit(&self, child: Node<'t>) -> BindingVisit {
+        let parameter_node = if self.children_are_parameters {
+            ParameterNode::Parameter
+        } else if self.block.is_some_and(|block| {
+            child.kind() == "block_parameters" && block.child_by_field_name("parameters") == Some(child)
+        }) {
+            ParameterNode::List
+        } else {
+            ParameterNode::Other
+        };
+        BindingVisit {
+            parameter_node,
+            fresh_scope: self.scope_body == Some(child)
+                || (self.method && child.kind() == "method_parameters"),
+        }
+    }
+}
+
+impl<'t> BlockParameters<'t> {
+    fn enter(&mut self, node: Node<'t>, kind: &str, visit: BindingVisit, src: &'t str) {
+        if matches!(visit.parameter_node, ParameterNode::Parameter) && kind != "destructured_parameter" {
+            // Activate the name before its default and every later parameter.
+            let name = if kind == "identifier" {
+                Some(node)
+            } else {
+                node.child_by_field_name("name")
+            };
+            if let Some(name) = name.filter(|name| name.kind() == "identifier") {
+                let text = &src[name.byte_range()];
+                self.bindings.push(text);
+                *self.active.entry(text).or_default() += 1;
+            }
+        }
+    }
+
+    fn children(&self, node: Node<'t>, kind: &str, visit: BindingVisit) -> ChildBindings<'t> {
+        let method = !self.active.is_empty() && matches!(kind, "method" | "singleton_method");
+        let scope_body = if method
+            || (!self.active.is_empty() && matches!(kind, "class" | "singleton_class" | "module"))
+        {
+            // Defaults and bodies have their own locals. The receiver keeps
+            // the surrounding scope. Resolve the body once for all children.
+            node.child_by_field_name("body")
+        } else {
+            None
+        };
+        ChildBindings {
+            block: matches!(kind, "block" | "do_block").then_some(node),
+            children_are_parameters: matches!(
+                (visit.parameter_node, kind),
+                (ParameterNode::List, "block_parameters")
+                    | (ParameterNode::Parameter, "destructured_parameter")
+            ),
+            method,
+            scope_body,
+        }
+    }
+
+    fn leave(&mut self, start: usize) {
+        for name in self.bindings.drain(start..) {
+            if let Entry::Occupied(mut binding) = self.active.entry(name) {
+                if *binding.get() == 1 {
+                    binding.remove();
+                } else {
+                    *binding.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeredocPairs<'t> {
+    bodies: HashMap<usize, Node<'t>>,
+    paired: HashSet<usize>,
+}
+
+impl<'t> HeredocPairs<'t> {
+    fn collect(root: Node<'t>) -> Self {
+        let mut pairs = Self::default();
+        // Siblings are read in opening order. Nested bodies use a separate
+        // queue because they are read before the outer body's siblings.
+        let mut queues = vec![(usize::MAX, VecDeque::new())];
+        let mut cursor = root.walk();
+        'tree: loop {
+            let node = cursor.node();
+            let kind = node.kind();
+            if matches!(kind, "heredoc_beginning" | "heredoc_body") {
+                while node.start_byte() >= queues.last().unwrap().0 {
+                    queues.pop();
+                }
+                let (_, openers) = queues.last_mut().unwrap();
+                if kind == "heredoc_beginning" {
+                    openers.push_back(node.id());
+                } else {
+                    if let Some(opener) = openers.pop_front() {
+                        pairs.bodies.insert(opener, node);
+                        pairs.paired.insert(node.id());
+                    }
+                    queues.push((node.end_byte(), VecDeque::new()));
+                }
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'tree;
+                }
+            }
+        }
+        pairs
+    }
+
+    // Walk bodies at their opener for binding decisions. The graph walker
+    // still visits each node at its original position with its original owner.
+    fn classify(
+        &self,
+        node: Node<'t>,
+        in_heredoc: bool,
+        visit: BindingVisit,
+        parameters: &mut BlockParameters<'t>,
+        src: &'t str,
+        bindings: &mut HashMap<usize, bool>,
+    ) {
+        stack_guard!();
+        let mut local_parameters;
+        let parameters = if visit.fresh_scope {
+            local_parameters = BlockParameters::default();
+            &mut local_parameters
+        } else {
+            parameters
+        };
+        let kind = node.kind();
+        parameters.enter(node, kind, visit, src);
+        if in_heredoc && kind == "identifier" {
+            bindings.insert(node.id(), parameters.active.contains_key(&src[node.byte_range()]));
+        }
+        if kind == "heredoc_beginning" {
+            if let Some(&body) = self.bodies.get(&node.id()) {
+                self.classify(body, true, BindingVisit::default(), parameters, src, bindings);
+            }
+        }
+        let children = parameters.children(node, kind, visit);
+        let start = parameters.bindings.len();
+        for child in node.named_children(&mut node.walk()) {
+            if child.kind() != "heredoc_body" || !self.paired.contains(&child.id()) {
+                self.classify(child, in_heredoc, children.visit(child), parameters, src, bindings);
+            }
+        }
+        if matches!(kind, "block" | "do_block") {
+            parameters.leave(start);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Extra {
     docstring: Option<String>,
     signature: Option<String>,
@@ -137,7 +322,74 @@ struct Cand {
     row: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Receiver<'t> {
+    definition: Node<'t>,
+    end: usize,
+    visible: bool,
+}
+
+// The outermost method stays the same across nested siblings, even after
+// several defs end. An ordinary header has an outer method but no call scope.
+#[derive(Clone, Copy, Default)]
+struct MethodContext<'t> {
+    outer: Option<usize>,
+    singleton_part: Option<usize>,
+    scope: Option<Node<'t>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeredocWalkScope {
+    File,
+    Class,
+    Method,
+    Header,
+    Omitted,
+}
+
+#[derive(Clone, Copy)]
+struct HeredocSite<'t> {
+    node: Node<'t>,
+    context: MethodContext<'t>,
+    walk: HeredocWalkScope,
+    outside_method: bool,
+    receiver: Option<Receiver<'t>>,
+    // The indexed declaration whose default the call walk skips.
+    skipped_default: Option<Node<'t>>,
+    // The hidden singleton whose own reads are excluded by an enclosing singleton.
+    hidden_singleton: Option<usize>,
+}
+
+struct RelocatedDefault<'t> {
+    body: Node<'t>,
+    walk_calls: bool,
+}
+
+#[derive(Default)]
+struct Heredocs<'t> {
+    active: bool,
+    openers: HashMap<usize, usize>,
+    receiver_bodies: HashMap<usize, Vec<Node<'t>>>,
+    relocated_defaults: HashMap<usize, Vec<RelocatedDefault<'t>>>,
+    // A scoped body is skipped at its original position. Its flag says whether
+    // visiting its children there would activate the file-wide heredoc walk.
+    scoped_bodies: HashMap<usize, bool>,
+    bodies_by_opener: HashMap<usize, Node<'t>>,
+    relocated_bodies: HashSet<usize>,
+    singleton_value_children: HashMap<usize, Vec<Node<'t>>>,
+}
+
+struct SingletonParts<'t> {
+    enclosing: Vec<Node<'t>>,
+    defaults: Vec<Node<'t>>,
+    moved_heredocs: Vec<Node<'t>>,
+}
+
 pub struct Walker<'t> {
+    root: Node<'t>,
+    heredocs: Option<Heredocs<'t>>,
+    singletons: HashMap<usize, SingletonParts<'t>>,
+    moved_heredocs: HashSet<usize>,
     src: &'t str,
     file_path: &'t str,
     line_starts: util::LineStarts,
@@ -155,6 +407,569 @@ pub struct Walker<'t> {
     /// For each parent, the last method whose visibility was worked out and what it was:
     /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
     visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
+    heredoc_bindings: HashMap<usize, bool>,
+}
+
+const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
+const RUBY_QUOTED_APPEND_MENTION_LIMIT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct QuotedAppend {
+    start: usize,
+    operator: usize,
+    end: usize,
+}
+
+fn quoted_append_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:^|\n)[ \t]*([a-z_][A-Za-z_0-9]*)[ \t]+<<["']"#).unwrap())
+}
+
+// A direct binding needs an identifier at the exact span of its name.
+fn may_bind_before_quoted_append(tree: &Tree, prefix: &str, name: &str) -> bool {
+    let Some(mut start) = prefix.find(name) else { return false };
+    let root = tree.root_node();
+    for _ in 0..RUBY_QUOTED_APPEND_MENTION_LIMIT {
+        let end = start + name.len();
+        let Some(mention) = root.named_descendant_for_byte_range(start, end) else { return true };
+        if mention.kind() == "identifier" && mention.start_byte() == start && mention.end_byte() == end {
+            return true;
+        }
+        let offset = start + 1;
+        let Some(next) = prefix[offset..].find(name) else { return false };
+        start = offset + next;
+    }
+    true
+}
+
+fn may_have_quoted_append(source: &str, tree: &Tree) -> bool {
+    let mut candidates = quoted_append_pattern().captures_iter(source);
+    let Some(first) = candidates.next() else { return false };
+    // Check only the first candidate's prefix. Keep the walk for any other candidate.
+    if !may_bind_before_quoted_append(tree, &source[..first.get(0).unwrap().start()], &first[1])
+        && candidates.next().is_none()
+    {
+        return false;
+    }
+    // An empty marker or a bare Unicode word can parse as a shift in a clean retry.
+    static UNCERTAIN: OnceLock<Regex> = OnceLock::new();
+    !UNCERTAIN.get_or_init(|| Regex::new(r#"<<[-~]?(?:''|""|``|[A-Za-z_0-9]*[^\x00-\x7f])"#).unwrap())
+        .is_match(source)
+}
+
+fn quoted_append_span(
+    source: &str, call: Node<'_>, name: Node<'_>, args: Node<'_>, opener: Node<'_>,
+) -> Option<QuotedAppend> {
+    let bytes = source.as_bytes();
+    let start = name.start_byte();
+    let operator = opener.start_byte();
+    let end = opener.end_byte();
+    let quote = *bytes.get(operator + 2)?;
+    let position = name.start_position();
+    let line_start = start.checked_sub(position.column)?;
+    if args.named_child_count() != 1 || call.end_byte() != end
+        || end - operator <= 4 || !matches!(quote, b'"' | b'\'')
+        || bytes.get(end - 1) != Some(&quote) || position.row != opener.end_position().row
+        || !quoted_append_pattern().is_match(source.get(line_start..operator + 3)?)
+    {
+        return None;
+    }
+    Some(QuotedAppend { start, operator, end })
+}
+
+// An unterminated heredoc can consume both closing ends, leaving a
+// top-level ERROR with the apparent command and heredoc as siblings.
+// There is no method body to prove a binding until after a tentative parse.
+fn quoted_append_in_root_error(
+    root: Node<'_>, source: &str, visible_sites: &mut HashMap<usize, &'static str>,
+) -> Option<QuotedAppend> {
+    if !root.is_error() {
+        return None;
+    }
+    let body = root.named_child(root.named_child_count().checked_sub(1)?)?;
+    let marker = body.named_child(body.named_child_count().checked_sub(1)?)?;
+    let mut statement = body.prev_named_sibling()?;
+    if statement.kind() == "comment" {
+        let before = statement.prev_named_sibling()?;
+        if source.as_bytes().get(statement.start_byte()) != Some(&b'#')
+            || before.end_position().row != statement.start_position().row
+            || !source.get(before.end_byte()..statement.start_byte())?
+                .bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            return None;
+        }
+        statement = before;
+    }
+    // A trailing semicolon can wrap the command and preceding statements in a body_statement.
+    let call = if statement.kind() == "body_statement" {
+        let call = statement.named_child(statement.named_child_count().checked_sub(1)?)?;
+        let suffix = source.get(call.end_byte()..statement.end_byte())?
+            .trim_start_matches([' ', '\t']).strip_prefix(';')?;
+        if !suffix.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+            return None;
+        }
+        call
+    } else {
+        statement
+    };
+    if body.kind() != "heredoc_body" || marker.kind() != "heredoc_end"
+        || marker.start_byte() != source.len() || marker.end_byte() != source.len()
+        || call.kind() != "call" || call.child_by_field_name("receiver").is_some()
+    {
+        return None;
+    }
+    let name = call.child_by_field_name("method")?;
+    let args = call.child_by_field_name("arguments")?;
+    let opener = args.named_child(0)?;
+    let gap = source.get(name.end_byte()..opener.start_byte())?;
+    if name.kind() != "identifier" || name.start_byte() != call.start_byte()
+        || args.kind() != "argument_list" || opener.kind() != "heredoc_beginning"
+        || gap.is_empty() || !gap.bytes().all(|c| matches!(c, b' ' | b'\t'))
+    {
+        return None;
+    }
+    let append = quoted_append_span(source, call, name, args, opener)?;
+
+    // Preserve intact declarations already exposed before the apparent opener.
+    // Other direct children can be fragments of the lost class or method.
+    let mut cursor = root.walk();
+    for (visited, child) in root.named_children(&mut cursor).enumerate() {
+        if child.start_byte() >= append.start {
+            break;
+        }
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return None;
+        }
+        let kind = child.kind();
+        if matches!(kind, "class" | "module" | "method" | "singleton_method") && !child.has_error() {
+            visible_sites.insert(child.start_byte(), kind);
+        }
+    }
+    Some(append)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    File,
+    Class,
+    Method,
+    Skipped,
+}
+
+// Match the method body walker's statement and name filters exactly.
+fn is_bare_call(name: &str, parent: &str) -> bool {
+    matches!(
+        parent,
+        "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
+    ) && !matches!(
+        name,
+        "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
+    ) && name.as_bytes().first().is_some_and(|c| !c.is_ascii_uppercase())
+}
+
+fn local_binding(node: Node, parent: Node) -> bool {
+    let field = match parent.kind() {
+        "method_parameters" | "block_parameters" | "lambda_parameters" | "destructured_parameter" => return true,
+        "assignment" | "operator_assignment" => "left",
+        "optional_parameter" | "keyword_parameter" | "splat_parameter"
+        | "hash_splat_parameter" | "block_parameter" => "name",
+        _ => return false,
+    };
+    parent.child_by_field_name(field).is_some_and(|n| n.id() == node.id())
+}
+
+// In recovery, only actual parameter names prove a binding. In particular,
+// do not visit keyword defaults or descend into blocks within those defaults.
+fn root_append_has_parameter(method: Node<'_>, name: &str, source: &str) -> bool {
+    let Some(parameters) = method.child_by_field_name("parameters") else { return false };
+    let mut cursor = parameters.walk();
+    let mut visited = 0;
+    loop {
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return false;
+        }
+        visited += 1;
+        let node = cursor.node();
+        match node.kind() {
+            "method_parameters" | "destructured_parameter" => {
+                if cursor.goto_first_child() {
+                    continue;
+                }
+            }
+            kind => {
+                let binding = match kind {
+                    "identifier" => Some(node),
+                    "optional_parameter" | "keyword_parameter" | "splat_parameter"
+                    | "hash_splat_parameter" | "block_parameter" => node.child_by_field_name("name"),
+                    _ => None,
+                };
+                if binding.is_some_and(|binding| {
+                    binding.kind() == "identifier" && source.get(binding.byte_range()) == Some(name)
+                }) {
+                    return true;
+                }
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
+}
+
+// In sync with findRubyQuotedAppend in src/extraction/languages/ruby.ts.
+fn find_quoted_append(
+    root: Node<'_>,
+    source: &str,
+    visible_sites: &mut HashMap<usize, &'static str>,
+    retry: bool,
+    root_error_append: Option<&QuotedAppend>,
+) -> Result<Option<QuotedAppend>, ()> {
+    let mut locals_by_body = HashMap::from([(root.id(), HashSet::new())]);
+    // Only explicit parameters prove an append receiver in a block body.
+    let mut block_parameters_by_body = HashMap::new();
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<Node<'_>> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut first_words = None;
+    let first_escape = source.find('\\');
+    let mut visited = 0;
+    let mut open_heredocs = 0;
+    let mut scopes = Vec::new();
+    // Local bindings on the retry can disprove a bare call even when
+    // they are insufficient to prove an append receiver.
+    let mut bindings: Vec<(Node<'_>, usize)> = Vec::new();
+    let mut bound_until: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut header_end = 0;
+    let mut candidate = None;
+    let mut verified_root_append = root_error_append.is_none();
+    loop {
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return Err(());
+        }
+        visited += 1;
+        let node = cursor.node();
+        if candidate.is_none() && (node.is_error() || node.is_missing()) {
+            return Err(());
+        }
+
+        // Record sites visible after the first append. Reject a retry that
+        // moves one into an unvisited subtree, but only when still parsed as
+        // code. An actual heredoc can hide a whole apparent definition.
+        let kind = node.kind();
+        let mut scope = if node.start_byte() < header_end {
+            WalkScope::Skipped
+        } else {
+            scopes.last().copied().unwrap_or(WalkScope::File)
+        };
+        let mut visible = false;
+        if scope != WalkScope::Skipped {
+            if matches!(kind, "class" | "method")
+                || (scope != WalkScope::Method && matches!(kind, "module" | "singleton_method"))
+            {
+                visible = true;
+                scope = if matches!(kind, "class" | "module") { WalkScope::Class } else { WalkScope::Method };
+                // A bodiless class walks the whole header. Methods and modules
+                // visit only their bodies, skipping receivers and default values.
+                header_end = match node.child_by_field_name("body") {
+                    Some(body) => body.start_byte(),
+                    None if kind == "class" => 0,
+                    None => node.end_byte(),
+                };
+            } else if kind == "assignment" && scope != WalkScope::Method {
+                let left = node.child_by_field_name("left").map(|left| left.kind());
+                if scope == WalkScope::File || left == Some("constant") {
+                    visible = matches!(left, Some("identifier" | "constant"));
+                    scope = WalkScope::Skipped;
+                }
+            } else if kind == "call" && scope != WalkScope::Method {
+                let method = node.child_by_field_name("method").and_then(|n| source.get(n.byte_range()));
+                if matches!(method, Some("include" | "extend" | "prepend"))
+                    && node.child_by_field_name("receiver").is_none()
+                    && node.child_by_field_name("arguments").is_some()
+                {
+                    visible = true;
+                    scope = WalkScope::Skipped; // The mixin hook consumes the entire call.
+                } else if matches!(method, Some("require" | "require_relative")) {
+                    visible = true;
+                }
+            }
+        }
+        // The body walker emits ordinary calls. Keep them distinct from
+        // imports and mixins, which also parse as calls outside methods.
+        // The append's own call is visited before its heredoc sets candidate.
+        if kind == "call" {
+            if candidate.is_some()
+                && scope == WalkScope::Method
+                && node.child_by_field_name("method").is_some_and(|m| m.end_byte() > m.start_byte())
+            {
+                visible_sites.insert(node.start_byte(), "body_call");
+            } else if retry && scope != WalkScope::Method && visible_sites.get(&node.start_byte()) == Some(&"body_call") {
+                return Err(());
+            }
+        }
+        if kind == "identifier" && (candidate.is_some() || retry) {
+            if let Some(&parent) = ancestors.last() {
+                let name = source.get(node.byte_range()).ok_or(())?;
+                visible = scope == WalkScope::Method && is_bare_call(name, parent.kind());
+                if let Some(&(local, owner)) = bindings.last() {
+                    if local_binding(node, parent) {
+                        // A block captures outer names. A new name expires at its end.
+                        let end = bound_until.entry((owner, name)).or_insert(0);
+                        *end = (*end).max(local.end_byte());
+                    }
+                }
+            }
+        }
+        if candidate.is_some() && visible {
+            visible_sites.insert(node.start_byte(), kind);
+        }
+        if root_error_append.is_some() && visible && visible_sites.get(&node.start_byte()) == Some(&kind) {
+            visible_sites.remove(&node.start_byte());
+        }
+        if retry && !visible && visible_sites.get(&node.start_byte()) == Some(&kind) && node.is_named() {
+            // A shadowed identifier in the repaired tree is a variable read.
+            if kind != "identifier" {
+                return Err(());
+            }
+            let &(_, owner) = bindings.last().ok_or(())?;
+            let name = source.get(node.byte_range()).ok_or(())?;
+            if bound_until.get(&(owner, name)).copied().unwrap_or(0) <= node.start_byte() {
+                return Err(());
+            }
+        }
+
+        match kind {
+            _ if candidate.is_some() => {}
+            // The scanner can end embedded documentation at an indented
+            // =end or an =end prefix, exposing the rest as code.
+            "comment" if bytes.get(node.start_byte()) == Some(&b'=') => return Err(()),
+            "argument_list" if matches!(bytes.get(node.start_byte()).copied(), Some(b'/' | b'%')) => {
+                // Ruby whitespace on the right can make a literal an operator.
+                if matches!(bytes.get(node.start_byte() + 1).copied(), Some(b'\t'..=b'\r' | b' ')) {
+                    return Err(());
+                }
+                let parent = ancestors.last();
+                // Bare yield can be the left operand when the operator is adjacent.
+                if parent.is_some_and(|parent| {
+                    parent.kind() == "yield" && parent.start_byte() + "yield".len() == node.start_byte()
+                }) {
+                    return Err(());
+                }
+                // A local name or an unseparated receiver call can be the left
+                // operand of division or modulo, even if the parser sees a literal.
+                if let Some(call) = parent.filter(|call| call.kind() == "call") {
+                    let method = call.child_by_field_name("method").ok_or(())?;
+                    let gap = bytes.get(method.end_byte()..node.start_byte()).ok_or(())?;
+                    if call.child_by_field_name("receiver").is_none()
+                        || gap.is_empty()
+                        || gap.iter().any(|&byte| !matches!(byte, b' ' | b'\t'))
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            "<<" => {
+                // The grammar can read a command heredoc as a binary shift.
+                let start = node.start_byte();
+                if ancestors.last().is_some_and(|parent| parent.kind() == "binary")
+                    && start > 0
+                    && matches!(bytes[start - 1], b'\t'..=b'\r' | b' ')
+                    && !matches!(bytes.get(node.end_byte()).copied(), Some(b'\t'..=b'\r' | b' '))
+                {
+                    return Err(());
+                }
+            }
+            "heredoc_end" => {
+                if node.start_byte() == node.end_byte() || open_heredocs == 0 {
+                    return Err(());
+                }
+                open_heredocs -= 1;
+            }
+            "uninterpreted" => {
+                // The node starts just after __END__, which must occupy its own line.
+                let rest = &bytes[node.start_byte()..];
+                if node.start_position().column != "__END__".len()
+                    || !(rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+                {
+                    return Err(());
+                }
+            }
+            "class" | "module" | "singleton_class" | "method" | "singleton_method" | "block" | "do_block" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut locals = HashSet::new();
+                    if let Some(params) = node.child_by_field_name("parameters") {
+                        for parameter in params.named_children(&mut params.walk()) {
+                            let name = if parameter.kind() == "optional_parameter" {
+                                parameter.child_by_field_name("name")
+                            } else {
+                                Some(parameter)
+                            };
+                            if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+                                locals.insert(source.get(name.byte_range()).ok_or(())?);
+                            }
+                        }
+                    }
+                    if matches!(kind, "block" | "do_block") {
+                        if !locals.is_empty() {
+                            block_parameters_by_body.insert(body.id(), locals);
+                        }
+                    } else {
+                        locals_by_body.insert(body.id(), locals);
+                    }
+                }
+            }
+            "binary" if root_error_append.is_some_and(|append| {
+                node.start_byte() == append.start && node.end_byte() == append.end
+            }) => {
+                let [.., owner, _, method, body] = ancestors.as_slice() else { return Err(()) };
+                let name = node.child_by_field_name("left")
+                    .and_then(|left| source.get(left.byte_range())).ok_or(())?;
+                if scope != WalkScope::Method
+                    || !matches!(owner.kind(), "class" | "module")
+                    || !matches!(method.kind(), "method" | "singleton_method")
+                    || method.child_by_field_name("body").is_none_or(|node| node.id() != body.id())
+                    || (!locals_by_body.get(&body.id()).is_some_and(|locals| locals.contains(name))
+                        && !root_append_has_parameter(*method, name, source))
+                {
+                    return Err(());
+                }
+                verified_root_append = true;
+            }
+            "assignment" => {
+                if let Some(locals) = ancestors.last().and_then(|p| locals_by_body.get_mut(&p.id())) {
+                    if let Some(left) = node.child_by_field_name("left").filter(|n| n.kind() == "identifier") {
+                        locals.insert(source.get(left.byte_range()).ok_or(())?);
+                    }
+                }
+            }
+            "heredoc_beginning" => {
+                open_heredocs += 1;
+                let args = ancestors.last().ok_or(())?;
+                let operator = node.start_byte();
+                let mut gap_start = operator;
+                while gap_start > 0 && matches!(bytes[gap_start - 1], b' ' | b'\t') {
+                    gap_start -= 1;
+                }
+                let separator = gap_start.checked_sub(1).map(|at| bytes[at]);
+                // A separator in an expression's operand position makes this a heredoc.
+                let explicit_operand = match args.kind() {
+                    "argument_list" => matches!(separator, Some(b'(' | b',')),
+                    "array" => matches!(separator, Some(b'[' | b',')),
+                    "assignment" => separator == Some(b'=')
+                        && args.child_by_field_name("right").is_some_and(|right| right.id() == node.id()),
+                    _ => false,
+                };
+                if !explicit_operand {
+                    let [outer @ .., call, args] = ancestors.as_slice() else { return Err(()) };
+                    if args.kind() != "argument_list" || call.kind() != "call" {
+                        return Err(());
+                    }
+                    let name = call.child_by_field_name("method").filter(|n| n.kind() == "identifier").ok_or(())?;
+                    // A sigil or continuation can make a shift look like a command.
+                    if operator == gap_start || name.end_byte() != gap_start {
+                        return Err(());
+                    }
+                    if call.child_by_field_name("receiver").is_none() {
+                        if name.start_byte() != call.start_byte() {
+                            return Err(());
+                        }
+                        let locals = outer.last().and_then(|p| locals_by_body.get(&p.id()));
+                        let start = name.start_byte();
+                        let p = name.start_position();
+                        let line_start = start.checked_sub(p.column).ok_or(())?;
+                        let word = source.get(name.byte_range()).ok_or(())?;
+                        let block_parameters = outer.last().and_then(|p| block_parameters_by_body.get(&p.id()));
+                        if !locals.is_some_and(|names| names.contains(word))
+                            && !block_parameters.is_some_and(|names| names.contains(word))
+                        {
+                            // A prior mention might bind this name outside the forms we track.
+                            static WORD: OnceLock<Regex> = OnceLock::new();
+                            static LOCAL: OnceLock<Regex> = OnceLock::new();
+                            let local = LOCAL.get_or_init(|| Regex::new(r"^[a-z_][A-Za-z_0-9]*$").unwrap());
+                            let implicit = word.strip_prefix('_').is_some_and(|tail| {
+                                !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                            });
+                            if locals.is_none()
+                                || !bytes[line_start..start].iter().all(|c| matches!(c, b' ' | b'\t'))
+                                || !local.is_match(word) || implicit
+                                || matches!(word, "it" | "__FILE__" | "__LINE__" | "__ENCODING__")
+                                || first_escape.is_some_and(|escape| escape < start)
+                            {
+                                return Err(());
+                            }
+                            let words = first_words.get_or_insert_with(|| {
+                                let mut result = HashMap::new();
+                                let pattern = WORD.get_or_init(|| Regex::new(r"[A-Za-z_0-9]+").unwrap());
+                                for found in pattern.find_iter(source) {
+                                    result.entry(found.as_str()).or_insert(found.start());
+                                }
+                                result
+                            });
+                            if words.get(word) != Some(&start) {
+                                return Err(());
+                            }
+                        } else {
+                            candidate = Some(quoted_append_span(source, *call, name, *args, node).ok_or(())?);
+                            if retry {
+                                return Ok(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            if retry {
+                match kind {
+                    "method" | "singleton_method" | "singleton_class" | "class" | "module" => {
+                        bindings.push((node, node.id()));
+                    }
+                    "block" | "do_block" | "lambda" => {
+                        if let Some(&(_, owner)) = bindings.last() {
+                            bindings.push((node, owner));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ancestors.push(node);
+            scopes.push(scope);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                // The scanner can lose a terminator without producing an error node.
+                return if candidate.is_some() || (verified_root_append && open_heredocs == 0
+                    && (root_error_append.is_none() || visible_sites.is_empty()))
+                {
+                    Ok(candidate)
+                } else {
+                    Err(())
+                };
+            }
+            if ancestors.pop() == bindings.last().map(|&(node, _)| node) {
+                bindings.pop();
+            }
+            scopes.pop();
+        }
+    }
+}
+
+fn quoted_append_is_shift(root: Node<'_>, append: &QuotedAppend) -> bool {
+    let Some(binary) = root.named_descendant_for_byte_range(append.start, append.end) else { return false };
+    binary.kind() == "binary"
+        && !binary.has_error()
+        && binary.start_byte() == append.start
+        && binary.end_byte() == append.end
+        && binary.child_by_field_name("left")
+            .is_some_and(|n| n.kind() == "identifier" && n.start_byte() == append.start)
+        && binary.child_by_field_name("operator")
+            .is_some_and(|n| n.kind() == "<<" && n.start_byte() == append.operator - 1)
+        && binary.child_by_field_name("right")
+            .is_some_and(|n| n.kind() == "string" && n.start_byte() == append.operator + 2 && n.end_byte() == append.end)
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -164,9 +979,78 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = crate::tree::parse(&mut parser, source, "ruby")?;
+    let mut tree = crate::tree::parse(&mut parser, source, "ruby")?;
+    if may_have_quoted_append(source, &tree) {
+        let mut parsed = Cow::Borrowed(source);
+        let mut tentative: Option<crate::tree::Tree> = None;
+        let mut visible_sites = HashMap::new();
+        let root_error_append = quoted_append_in_root_error(tree.root_node(), source, &mut visible_sites);
+        for attempt in 0..=RUBY_QUOTED_APPEND_RETRIES {
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let current = tentative.as_ref().unwrap_or(&tree);
+            let found = match (&root_error_append, attempt) {
+                (Some(append), 0) => Ok(Some(*append)),
+                _ => find_quoted_append(
+                    current.root_node(), &parsed, &mut visible_sites, tentative.is_some(), root_error_append.as_ref(),
+                ),
+            };
+            let append = match found {
+                Ok(Some(append)) if attempt < RUBY_QUOTED_APPEND_RETRIES
+                    && (root_error_append.is_none() || attempt == 0) => append,
+                Ok(None) if !crate::parse_budget::deadline_reached() => {
+                    if let Some(repaired) = tentative.take() {
+                        tree = repaired;
+                    }
+                    break;
+                }
+                _ => break,
+            };
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let mut corrected = parsed.into_owned();
+            let before = append.operator - 1;
+            let shift = if corrected.as_bytes()[before] == b'\t' { "<<\t" } else { "<< " };
+            corrected.replace_range(before..append.operator + 2, shift);
+            let retry = match crate::tree::parse(&mut parser, &corrected, "ruby") {
+                Ok(tree) => tree,
+                // Let WASM judge an error tree outside the native parity policy.
+                Err(err) if err.starts_with("defer:") => return Err(err),
+                Err(_) => break,
+            };
+            if (root_error_append.is_some() && retry.root_node().has_error())
+                || !quoted_append_is_shift(retry.root_node(), &append)
+            {
+                break;
+            }
+            tentative = Some(retry);
+            parsed = Cow::Owned(corrected);
+        }
+    }
+
+    let mut heredoc_bindings = HashMap::new();
+    if source.contains("<<") && source.contains('|') {
+        let root = tree.root_node();
+        let pairs = HeredocPairs::collect(root);
+        if !pairs.paired.is_empty() {
+            pairs.classify(
+                root,
+                false,
+                BindingVisit::default(),
+                &mut BlockParameters::default(),
+                source,
+                &mut heredoc_bindings,
+            );
+        }
+    }
 
     let mut w = Walker {
+        root: tree.root_node(),
+        heredocs: None,
+        singletons: HashMap::new(),
+        moved_heredocs: HashSet::new(),
         src: source,
         file_path,
         line_starts: util::line_starts(source),
@@ -182,10 +1066,11 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
         visibility_seen: RefCell::new(HashMap::new()),
+        heredoc_bindings,
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     let mut flags = BoolFlags::default();
     flags.set(FLAG_IS_EXPORTED, false);
     let file_id = w.arena.put(&ids::file_node_id(file_path));
@@ -235,6 +1120,203 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         refs: w.tables.refs,
         arena: w.arena.into_vec(),
     })
+}
+
+/// Match Ruby's FIFO openers, with interpolation heredocs queued inside their parent body.
+fn ruby_heredocs<'t>(root: Node<'t>, src: &str) -> Heredocs<'t> {
+    use HeredocWalkScope::{Class, File, Header, Method, Omitted};
+    let mut heredocs = Heredocs::default();
+    let mut pending = vec![Some((HeredocSite {
+        node: root, context: MethodContext::default(), walk: File, outside_method: true, receiver: None,
+        skipped_default: None,
+        hidden_singleton: None,
+    }, None))];
+    let mut levels = vec![(VecDeque::new(), false)];
+    while let Some(step) = pending.pop() {
+        let Some((site, parent_id)) = step else {
+            levels.pop();
+            continue;
+        };
+        let HeredocSite {
+            node, mut context, mut walk, mut outside_method, receiver, skipped_default, mut hidden_singleton,
+        } = site;
+        let (level, values_only) = levels.last_mut().unwrap();
+        let mut values_only = *values_only;
+        let children = node.named_children(&mut node.walk()).collect::<Vec<_>>();
+        let kind = node.kind();
+        match kind {
+            "heredoc_beginning" => level.push_back(site),
+            "heredoc_body" => {
+                if let Some(opener) = level.pop_front() {
+                    heredocs.openers.insert(node.id(), opener.node.start_byte());
+                    // Interpolations walk with the opener, even if the parser put the body
+                    // outside that scope. Use it when matching heredocs nested in the body.
+                    if opener.context.scope.is_some() {
+                        context = opener.context;
+                    }
+                    outside_method = opener.outside_method;
+                    hidden_singleton = opener.hidden_singleton;
+                    // A receiver body can be deep in the parameters or body.
+                    // Direct children are classified by their opener at the def.
+                    let body_end = node.end_byte();
+                    if values_only {
+                        // The call walk never enters this interpolation. For singleton
+                        // readers, follow its inner heredocs from their openers so a
+                        // detached default stays separate from a detached receiver.
+                        heredocs.singleton_value_children.insert(opener.node.id(), children.clone());
+                        heredocs.singleton_value_children.insert(node.id(), Vec::new());
+                    } else if let Some(owner) = opener.receiver.filter(|owner| {
+                        owner.visible && body_end > owner.end && body_end <= owner.definition.end_byte()
+                    }) {
+                        if node.start_byte() >= owner.end && parent_id != Some(owner.definition.id()) {
+                            heredocs.receiver_bodies.entry(owner.definition.id()).or_default().push(node);
+                        }
+                    } else {
+                        // The value walk reads ordinary headers. Follow the opener whenever
+                        // a nested singleton separates it from its body, including receivers.
+                        let landing = site.context;
+                        // Cross-method recovery needs a real owner and a visited destination
+                        // declaration. An ordinary header is eligible for value reads only.
+                        let landing_walk = if landing.scope.is_some() { Method } else { Header };
+                        let moved_default = opener.skipped_default.filter(|owner| {
+                            (opener.context.outer == landing.outer && opener.context.singleton_part != landing.singleton_part)
+                                || (opener.walk == Header && site.walk == landing_walk
+                                    && landing.outer.is_some() && node.start_byte() >= owner.end_byte())
+                        });
+                        if let Some(owner) = moved_default {
+                            context = opener.context;
+                            // A body landing in another header moves only its reads.
+                            let defaults = heredocs.relocated_defaults.entry(owner.id()).or_default();
+                            defaults.push(RelocatedDefault { body: node, walk_calls: landing.scope.is_some() });
+                            if landing.scope.is_some() {
+                                context.scope = Some(owner);
+                            } else {
+                                values_only = true;
+                            }
+                        }
+                        if moved_default.is_some() || opener.context.scope.is_some_and(|owner| {
+                            Some(owner) != landing.scope && parent_id != Some(owner.id())
+                        }) {
+                            heredocs.bodies_by_opener.insert(opener.node.id(), node);
+                            heredocs.relocated_bodies.insert(node.id());
+                            if !values_only && walk != Omitted && matches!(opener.walk, Method | Header) {
+                                walk = Method;
+                            }
+                        } else if hidden_singleton != site.hidden_singleton {
+                            // Moving across a hidden singleton only changes singleton readers.
+                            heredocs.singleton_value_children.insert(opener.node.id(), children.clone());
+                            heredocs.singleton_value_children.insert(node.id(), Vec::new());
+                        }
+                    }
+                    // Only nested singleton readers exclude a body opened outside a method.
+                    if outside_method {
+                        heredocs.singleton_value_children.insert(node.id(), Vec::new());
+                    }
+                }
+                if values_only {
+                    walk = Omitted;
+                }
+                levels.push((VecDeque::new(), values_only));
+                pending.push(None);
+            }
+            _ => {}
+        }
+        let singleton = kind == "singleton_method";
+        let method = kind == "method";
+        let object = if singleton { node.child_by_field_name("object") } else { None };
+        let body = if singleton || method { node.child_by_field_name("body") } else { None };
+        let parameters = if singleton || method { node.child_by_field_name("parameters") } else { None };
+        // A def inside a skipped header cannot restart the call walk. For a
+        // visited nested singleton, the receiver still runs in the enclosing scope.
+        let visible = context.outer.is_none() || context.scope.is_some();
+        let walks_parameters = singleton && context.scope.is_some();
+        let (header, inside) = if visible && (singleton || method) {
+            let header = MethodContext {
+                outer: context.outer.or(Some(node.id())),
+                singleton_part: if walks_parameters { Some(node.id()) } else { context.singleton_part },
+                scope: if walks_parameters { context.scope } else { None },
+            };
+            (header, MethodContext { scope: Some(node), ..header })
+        } else if visible && kind == "class" {
+            (MethodContext::default(), MethodContext::default())
+        } else {
+            (context, context)
+        };
+        let starts_scope = singleton || method || kind == "class";
+        let inherited = if starts_scope { None } else { receiver };
+        // Match the declaration dispatcher's subtree skips. Inside a method it
+        // is the call walker instead, which traverses assignments and modules.
+        let dispatches = matches!(walk, File | Class);
+        let class_like = kind == "class" || (dispatches && kind == "module");
+        let class_body = if class_like { node.child_by_field_name("body") } else { None };
+        let name = if singleton || method { node.child_by_field_name("name") } else { None };
+        let skipped_assignment = kind == "assignment" && (walk == File || (walk == Class &&
+            node.child_by_field_name("left").or_else(|| children.first().copied())
+                .is_some_and(|left| left.kind() == "constant")));
+        let skipped_mixin = dispatches && kind == "call" && node.child_by_field_name("receiver").is_none()
+            && node.child_by_field_name("method").is_some_and(|name| {
+                matches!(src.get(name.byte_range()), Some("include" | "extend" | "prepend"))
+            }) && (node.child_by_field_name("arguments").is_some()
+                || children.iter().any(|child| child.kind() == "argument_list"));
+        pending.extend(children.into_iter().rev().map(|child| {
+            let enters_scope = Some(child) == body || (walks_parameters && Some(child) == parameters);
+            let mut child_context = if enters_scope { inside } else { header };
+            let is_receiver = object == Some(child);
+            let receiver = if is_receiver {
+                // A default opened in the receiver can land inside this very singleton.
+                if walks_parameters {
+                    child_context.singleton_part = Some(child.id());
+                }
+                Some(Receiver { definition: node, end: child.end_byte(), visible })
+            } else {
+                inherited
+            };
+            let hidden_part = singleton && !visible && !is_receiver;
+            let child_walk = if walk == Omitted || ((starts_scope || kind == "module") && walk == Header)
+                || skipped_assignment || skipped_mixin
+            {
+                Omitted
+            } else if singleton || method {
+                if name.is_none_or(|name| name.is_missing()) {
+                    Omitted
+                } else if enters_scope || walks_parameters {
+                    Method
+                } else {
+                    Header
+                }
+            } else if class_like {
+                match class_body {
+                    Some(body) if body == child => Class,
+                    None if kind == "class" => Class,
+                    _ => Omitted,
+                }
+            } else {
+                walk
+            };
+            Some((HeredocSite {
+                node: child,
+                context: child_context,
+                walk: child_walk,
+                // A method receiver evaluates in the surrounding scope.
+                outside_method: if visible && starts_scope && !is_receiver {
+                    kind == "class"
+                } else {
+                    outside_method
+                },
+                receiver,
+                // An unvisited declaration keeps the nearest indexed default owner.
+                skipped_default: if visible && !walks_parameters && Some(child) == parameters {
+                    Some(node)
+                } else if (starts_scope && visible && !is_receiver) || kind == "heredoc_body" {
+                    None
+                } else {
+                    skipped_default
+                },
+                hidden_singleton: if hidden_part { Some(node.id()) } else { hidden_singleton },
+            }, Some(node.id())))
+        }));
+    }
+    heredocs
 }
 
 impl<'t> Walker<'t> {
@@ -530,6 +1612,10 @@ impl<'t> Walker<'t> {
 
     fn visit_node(&mut self, node: Node<'t>) {
         stack_guard!();
+        let kind = node.kind();
+        if kind == "heredoc_body" && self.skip_heredoc_body(node) {
+            return;
+        }
         // Language hook FIRST (tree-sitter.ts:943) — a handled subtree is
         // scanned for fn-ref candidates and never reaches the ladder (or the
         // maybeCaptureFnRefs call below).
@@ -538,7 +1624,6 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        let kind = node.kind();
         let mut skip_children = false;
 
         self.maybe_capture_fn_refs(node);
@@ -549,7 +1634,7 @@ impl<'t> Walker<'t> {
             if self.inside_class_like() {
                 self.extract_method(node);
             } else {
-                self.extract_function(node);
+                self.extract_function(node, &[]);
             }
             skip_children = true;
         } else if kind == "class" {
@@ -557,12 +1642,11 @@ impl<'t> Walker<'t> {
             skip_children = true;
         } else if kind == "singleton_method" {
             // methodTypes-only: extractMethod's 1747 gate bounces a top-level
-            // `def self.x` to extractFunction — a plain function named x (the
-            // receiver object is ignored everywhere).
+            // `def self.x` to extractFunction — a plain function named x.
             if self.inside_class_like() {
                 self.extract_method(node);
             } else {
-                self.extract_function(node);
+                self.extract_function(node, &[]);
             }
             skip_children = true;
         } else if kind == "assignment"
@@ -600,12 +1684,29 @@ impl<'t> Walker<'t> {
 
     fn visit_function_body(&mut self, body: Node<'t>) {
         stack_guard!();
-        self.visit_for_calls_and_structure(body);
+        self.visit_for_calls_and_structure(body, BindingVisit::default(), &mut BlockParameters::default());
     }
 
-    fn visit_for_calls_and_structure(&mut self, node: Node<'t>) {
+    fn visit_for_calls_and_structure(
+        &mut self,
+        node: Node<'t>,
+        visit: BindingVisit,
+        block_parameters: &mut BlockParameters<'t>,
+    ) {
         stack_guard!();
         let kind = node.kind();
+        if kind == "heredoc_body" && (self.moved_heredocs.contains(&node.id()) || self.skip_heredoc_body(node)) {
+            return;
+        }
+        let mut local_parameters;
+        let block_parameters = if visit.fresh_scope {
+            local_parameters = BlockParameters::default();
+            &mut local_parameters
+        } else {
+            block_parameters
+        };
+        block_parameters.enter(node, kind, visit, self.src);
+
         self.maybe_capture_fn_refs(node);
 
         if kind == "call" {
@@ -614,9 +1715,12 @@ impl<'t> Walker<'t> {
             // extractBareCall: statement-level identifiers in BLOCK_PARENTS
             // bodies (`do…end` = body_statement; brace blocks are block_body —
             // NOT in the set, so `5.times { beep }` emits nothing for beep).
-            let name = bare.to_string();
-            let from = self.top_row();
-            self.push_ref_at(from, &name, edge_kind_index("calls").unwrap(), node);
+            let bound = self.heredoc_bindings.get(&node.id()).copied()
+                .unwrap_or_else(|| block_parameters.active.contains_key(bare));
+            if !bound {
+                let from = self.top_row();
+                self.push_ref_at(from, bare, edge_kind_index("calls").unwrap(), node);
+            }
         }
 
         // (No INSTANTIATION_KINDS for ruby — `.new` is handled in extract_call;
@@ -624,18 +1728,29 @@ impl<'t> Walker<'t> {
 
         // Nested NAMED defs become their own function nodes; classes extract.
         // A `module` inside a body mints NOTHING (the visitNode hook does not
-        // run here) — its children just recurse. Same for singleton_method
-        // (functionTypes-only check): unmatched, recursed.
+        // run here) — its children just recurse.
         // `nestedName && nestedName !== '<anonymous>'`: a name that is a
         // zero-width MISSING node is the empty string, which is falsy, so such a
         // `def` is walked as any node (its calls the enclosing scope's) and no
         // visibility is asked for it. The hooks the reference asks next
         // (React's handler hooks, curried wrappers, declarator-bound functions,
         // constructor members) are TypeScript and JavaScript's alone.
-        if kind == "method" {
+        if matches!(kind, "method" | "singleton_method") {
             let name = self.extract_name(node);
             if !name.is_empty() && name != "<anonymous>" {
-                self.extract_function(node);
+                if kind == "singleton_method" {
+                    // A singleton definition evaluates its receiver in the enclosing scope.
+                    let parts = self.singleton_parts(node);
+                    for &expression in &parts.enclosing {
+                        self.visit_for_calls_and_structure(expression, BindingVisit::default(), block_parameters);
+                    }
+                    // The tree still places these inside the function's parameters or body.
+                    self.moved_heredocs.extend(parts.moved_heredocs.iter().map(Node::id));
+                    self.extract_function(node, &parts.defaults);
+                    self.singletons.insert(node.id(), parts);
+                } else {
+                    self.extract_function(node, &[]);
+                }
                 return;
             }
         }
@@ -644,46 +1759,117 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for c in node.named_children(&mut node.walk()) {
-            self.visit_for_calls_and_structure(c);
+        let expression = if kind == "heredoc_beginning" {
+            self.get_heredocs().bodies_by_opener.get(&node.id()).copied().unwrap_or(node)
+        } else {
+            node
+        };
+        let children = block_parameters.children(node, kind, visit);
+        let start = block_parameters.bindings.len();
+        for c in expression.named_children(&mut expression.walk()) {
+            self.visit_for_calls_and_structure(c, children.visit(c), block_parameters);
+        }
+        if matches!(kind, "block" | "do_block") {
+            block_parameters.leave(start);
         }
     }
 
-    /// rubyExtractor.extractBareCall (languages/ruby.ts:77-105).
+    fn active_heredocs(&self) -> Option<&Heredocs<'t>> {
+        self.heredocs.as_ref().filter(|h| h.active)
+    }
+
+    fn get_heredocs(&mut self) -> &mut Heredocs<'t> {
+        let heredocs = self.cached_heredocs();
+        heredocs.active = true;
+        heredocs
+    }
+
+    fn cached_heredocs(&mut self) -> &mut Heredocs<'t> {
+        self.heredocs.get_or_insert_with(|| {
+            if self.src.contains("<<") { ruby_heredocs(self.root, self.src) } else { Heredocs::default() }
+        })
+    }
+
+    fn visit_relocated_defaults(&mut self, node: Node<'t>, empty_class_method: bool) {
+        if node.child_by_field_name("parameters").is_none() {
+            return;
+        }
+        // Empty class methods never started the file-wide heredoc walk. Claim
+        // only their own bodies, leaving unrelated hidden openers untouched.
+        let heredocs = if empty_class_method { self.cached_heredocs() } else { self.get_heredocs() };
+        let Some(defaults) = heredocs.relocated_defaults.remove(&node.id()) else { return };
+        let scoped = !heredocs.active;
+        for RelocatedDefault { body, walk_calls } in defaults {
+            if walk_calls {
+                for child in body.named_children(&mut body.walk()) {
+                    self.visit_function_body(child);
+                }
+            }
+            if scoped {
+                // A nested consumer can activate the walk. Defer that effect until
+                // we reach this body, so earlier siblings keep their original calls.
+                let heredocs = self.cached_heredocs();
+                let activate = std::mem::take(&mut heredocs.active);
+                heredocs.scoped_bodies.insert(body.id(), activate);
+            }
+        }
+    }
+
+    fn skip_heredoc_body(&mut self, node: Node) -> bool {
+        let Some(heredocs) = self.heredocs.as_mut() else { return false };
+        if heredocs.active {
+            return heredocs.relocated_bodies.contains(&node.id());
+        }
+        let Some(&activate) = heredocs.scoped_bodies.get(&node.id()) else { return false };
+        heredocs.active = activate;
+        true
+    }
+
+    fn is_relocated_heredoc(&self, node: Node) -> bool {
+        self.heredocs.as_ref().is_some_and(|heredocs| {
+            if heredocs.active { heredocs.relocated_bodies.contains(&node.id()) }
+            else { heredocs.scoped_bodies.contains_key(&node.id()) }
+        })
+    }
+
+    fn singleton_parts(&mut self, node: Node<'t>) -> SingletonParts<'t> {
+        let receiver = node.child_by_field_name("object");
+        let parameters = node.child_by_field_name("parameters");
+        let moved_heredocs = self.get_heredocs().receiver_bodies.remove(&node.id()).unwrap_or_default();
+        let heredocs = self.heredocs.as_ref().unwrap();
+        let mut enclosing: Vec<_> = receiver.into_iter().collect();
+        enclosing.extend_from_slice(&moved_heredocs);
+        let mut defaults: Vec<_> = parameters.into_iter().collect();
+        for child in node.named_children(&mut node.walk()) {
+            if child.kind() != "heredoc_body" || heredocs.relocated_bodies.contains(&child.id()) ||
+                self.moved_heredocs.contains(&child.id())
+            {
+                continue;
+            }
+            let belongs_to_defaults = heredocs.openers.get(&child.id()).is_some_and(|opener| {
+                parameters.is_some_and(|parameters| parameters.byte_range().contains(opener))
+            });
+            if belongs_to_defaults {
+                defaults.push(child);
+            } else {
+                enclosing.push(child);
+            }
+        }
+        SingletonParts { enclosing, defaults, moved_heredocs }
+    }
+
+    /// rubyExtractor.extractBareCall
     fn bare_call_name(&self, node: Node) -> Option<&'t str> {
         if node.kind() != "identifier" {
             return None;
         }
-        let parent = node.parent()?;
-        if !matches!(
-            parent.kind(),
-            "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
-        ) {
-            return None;
-        }
         let name = self.text(node);
-        if matches!(
-            name,
-            "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
-        ) {
-            return None;
-        }
-        // charCodeAt(0) in [65,90] — ASCII uppercase only (constants).
-        let first = name.as_bytes().first().copied().unwrap_or(0);
-        if (65..=90).contains(&first) {
-            return None;
-        }
-        // The hook returns `''` for an identifier that is a zero-width MISSING
-        // node, and the body walker's `if (calleeName && …)` makes no call of it.
-        if name.is_empty() {
-            return None;
-        }
-        Some(name)
+        is_bare_call(name, node.parent()?.kind()).then_some(name)
     }
 
     // --- extractors --------------------------------------------------------------
 
-    fn extract_function(&mut self, node: Node<'t>) {
+    fn extract_function(&mut self, node: Node<'t>, singleton_defaults: &[Node<'t>]) {
         stack_guard!();
         let name = self.extract_name(node);
         if name == "<anonymous>" {
@@ -701,11 +1887,18 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         // (ruby ∉ TYPE_ANNOTATION_LANGUAGES; decorators are a structural no-op)
         self.stack.push(Scope { row, kind: "function", name });
+        // Keep calls in nested singleton defaults when moving the body into its own scope.
+        for &default in singleton_defaults {
+            self.visit_function_body(default);
+        }
+        // A nested method can end before its default heredoc, even without a body.
+        if singleton_defaults.is_empty() {
+            self.visit_relocated_defaults(node, false);
+        }
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
         self.stack.pop();
-        // `parameters` are NEVER walked — a call in a default value emits nothing.
     }
 
     fn extract_method(&mut self, node: Node<'t>) {
@@ -719,7 +1912,9 @@ impl<'t> Walker<'t> {
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         self.stack.push(Scope { row, kind: "method", name });
-        if let Some(body) = node.child_by_field_name("body") {
+        let body = node.child_by_field_name("body");
+        self.visit_relocated_defaults(node, body.is_none());
+        if let Some(body) = body {
             self.visit_function_body(body);
         }
         self.stack.pop();
@@ -1148,7 +2343,14 @@ impl<'t> Walker<'t> {
         let refs_kind = edge_kind_index("references").unwrap();
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
-            let mut stack: Vec<Node> = vec![scope.node];
+            let singleton = self.singletons.get(&scope.node.id());
+            let mut stack = if let Some(parts) = singleton {
+                let mut roots = parts.defaults.clone();
+                roots.extend(scope.node.child_by_field_name("body"));
+                roots
+            } else {
+                vec![scope.node]
+            };
             // flushValueRefs takes in the scope node's next named sibling when
             // it is a `block` or a `function_body` (written for Dart's and
             // Pascal's bodies). Ruby has a `block` (`{ |x| … }`), which a clean
@@ -1157,9 +2359,11 @@ impl<'t> Walker<'t> {
             // it first). A scope node is never zero-width (an empty name makes
             // no node, and a `def` or an assignment holds a token),
             // so tree-sitter's sibling is exact.
-            if let Some(sib) = scope.node.next_named_sibling() {
-                if matches!(sib.kind(), "function_body" | "block") {
-                    stack.push(sib);
+            if singleton.is_none() {
+                if let Some(sib) = scope.node.next_named_sibling() {
+                    if matches!(sib.kind(), "function_body" | "block") {
+                        stack.push(sib);
+                    }
                 }
             }
             let mut visited = 0usize;
@@ -1168,9 +2372,44 @@ impl<'t> Walker<'t> {
                     break;
                 }
                 visited += 1;
+                let kind = n.kind();
+                if kind == "heredoc_body" && self.is_relocated_heredoc(n) {
+                    continue;
+                }
+                if kind == "heredoc_body" && self.moved_heredocs.contains(&n.id()) {
+                    // A receiver heredoc can land inside a later ordinary method.
+                    // Keep the broad reads of enclosing methods that contain its opener.
+                    if singleton.is_some() || self.heredocs.as_ref().and_then(|h| h.openers.get(&n.id()))
+                        .is_some_and(|&opener| opener < scope.node.start_byte())
+                    {
+                        continue;
+                    }
+                }
+                if singleton.is_some() {
+                    if let Some(children) = self.active_heredocs().and_then(|h| h.singleton_value_children.get(&n.id())) {
+                        stack.extend_from_slice(children);
+                        continue;
+                    }
+                    if kind == "singleton_method" {
+                        // A nested singleton evaluates its receiver here, even when
+                        // its declaration was skipped by the call walk.
+                        if let Some(nested) = self.singletons.get(&n.id()) {
+                            for &expression in &nested.enclosing {
+                                if self.moved_heredocs.contains(&expression.id()) {
+                                    stack.extend(expression.named_children(&mut expression.walk()));
+                                } else {
+                                    stack.push(expression);
+                                }
+                            }
+                        } else {
+                            stack.extend(n.child_by_field_name("object"));
+                        }
+                        continue;
+                    }
+                }
                 // `constant` is the ruby-live reader kind (a constant read IS
                 // a constant node); reverse-source-order traversal preserved.
-                if matches!(n.kind(), "identifier" | "constant" | "name" | "simple_identifier") {
+                if matches!(kind, "identifier" | "constant" | "name" | "simple_identifier") {
                     let ref_name = self.text(n);
                     if let Some(&target_row) = targets.get(ref_name) {
                         let target_id = self.node_ids[target_row as usize].as_str();
@@ -1194,7 +2433,13 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for c in n.named_children(&mut n.walk()) {
+                let expression = if kind == "heredoc_beginning" {
+                    self.heredocs.as_ref().and_then(|heredocs| heredocs.bodies_by_opener.get(&n.id()))
+                        .copied().filter(|body| self.is_relocated_heredoc(*body)).unwrap_or(n)
+                } else {
+                    n
+                };
+                for c in expression.named_children(&mut expression.walk()) {
                     stack.push(c);
                 }
             }

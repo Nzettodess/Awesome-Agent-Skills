@@ -8,6 +8,7 @@
     "start": "next start",
     "types:check": "next typegen && tsc --noEmit",
     "lint": "eslint",
+    "contacts:preview": "wrangler d1 execute DB --local --config wrangler.local.jsonc --file migrations/0001_contact.sql && wrangler pages dev out --ip 127.0.0.1 --port 8796 --d1 DB=rae-local --binding LOCAL_CONTACT=1",
     "pages:preview": "next build && wrangler pages dev out --port 8788",
     "pages:deploy": "next build && wrangler pages deploy out"
   },
@@ -53,7 +54,12 @@
       "miniflare>sharp": "0.35.5",
       "source-map-js": "^1.2.2",
       "zod@4": "^4.6.7",
-      "minimatch@10": "^11.0.1"
+      "minimatch@10": "^11.0.8",
+      "minimatch@11": "^11.0.8",
+      "semver@6": "^6.3.2",
+      "semver@7": "^7.8.6",
+      "cross-spawn@7": "^7.1.1",
+      "hast-util-from-html": "^2.1.0"
     }
   }
 }

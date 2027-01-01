@@ -13,7 +13,7 @@ from rich.style import Style as RichStyle
 from rich.syntax import PygmentsSyntaxTheme
 from rich.theme import Theme
 
-from ..theme import COLOR_INK, COLOR_INK_SOFT, COLOR_MINT, COLOR_PRIMARY, COLOR_SKY, THEME_DIM
+from ..ui.theme import COLOR_INK, COLOR_INK_SOFT, COLOR_MINT, COLOR_PRIMARY, COLOR_SKY, THEME_DIM
 
 INK = COLOR_INK
 INK_SOFT = COLOR_INK_SOFT
@@ -42,6 +42,8 @@ PULSE = ["#5a2a3c", "#8a2f55", "#c2346f", "#ff3d8b", "#c2346f", "#8a2f55"]
 class RaeCode(PygmentsStyle):
     """Code colors from the design tokens."""
 
+    # Pygments defaults to a white background, which hides the light ink on a dark terminal.
+    background_color = None
     styles = {
         TextToken: INK,
         Keyword: f"bold {PINK}",

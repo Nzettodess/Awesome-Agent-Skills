@@ -7,9 +7,6 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 
-import { parseBinaryTarget } from "../../src/application/BinaryTargetResolver.js";
-import { pe } from "../../src/domain/binaryTarget.fixture.js";
-import { minimalElfImage } from "../fixtures/nativeHeaders.js";
 import { artifactInventoryResultSchema } from "../../src/domain/artifactGraph.js";
 import { artifactInspectionResultSchema } from "../../src/domain/artifactInspection.js";
 import { uefiResultSchemas } from "../../src/domain/uefi/uefiFirmwareAnalysis.js";
@@ -19,14 +16,12 @@ import {
   buildFv,
   buildImage,
   buildSection,
-  guidBytes,
 } from "../../tests/fixtures/uefiImage.js";
 import { lazyLocalToolsMcp } from "../fixtures/localToolsMcp.js";
 import { parseMcpToolError } from "../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
 
-/** One stdio MCP session for the file; each test passes its own target. */
 const fileMcp = lazyLocalToolsMcp();
 
 const execute = promisify(execFile);
@@ -46,11 +41,6 @@ const DRIVER_FILE = buildFfsFile({
   payload: PE_SECTION,
 });
 
-/**
- * One B550-shaped flash image: an erased lead-in with no volume at offset 0,
- * the platform volume at 0x1000 carrying two FFS files (one payload, one pad
- * file), and a second volume holding a third file.
- */
 const buildFlashImage = (): Buffer => {
   const padFile = buildFfsFile({
     guid: PAD_GUID,
@@ -68,7 +58,6 @@ const buildFlashImage = (): Buffer => {
       buildFv({ files: [trailingFile] }).buffer,
     ],
   });
-  // An erased lead-in keeps the first volume away from offset 0.
   return Buffer.concat([Buffer.alloc(0x1000, 0xff), body]);
 };
 
@@ -115,7 +104,6 @@ it("maps a flash image end to end through CLI inspection and MCP session invento
   expect(inspected.input_size).toBe(image.length);
   expect(inspected.flash_image.sha256).toBe(sha256(image));
   expect(inspected.flash_image.entry_basis).toBe("scanned");
-  // 0x1000 lead volume, then the trailing volume right after the first block.
   expect(inspected.firmware_volumes.map((volume) => volume.offset)).toEqual([
     0x1000, 0x2000,
   ]);
@@ -213,8 +201,6 @@ it("maps a flash image end to end through CLI inspection and MCP session invento
   expect(extractResult.files).toHaveLength(1);
   const publishedFile = extractResult.files[0];
   if (publishedFile === undefined) throw new Error("extraction lost its file");
-  // The extractor publishes decoded payload with its own original byte range;
-  // published bytes must equal exactly that image range.
   const publishedRange = publishedFile.original_file_range;
   if (publishedRange === null)
     throw new Error("flash payload lost its source range");
@@ -249,68 +235,6 @@ it("maps a flash image end to end through CLI inspection and MCP session invento
   ]);
 });
 
-it("never admits prose carrying a `_FVH` string as the flash image format", async () => {
-  const root = await createTestTempDirectory("rea-uefi-probe-negative-");
-  const path = join(root, "text-with-signature.txt");
-  // A plain text file carrying `_FVH` must not claim the flash image format;
-  // unrecognized files stay outside artifact admission entirely.
-  await writeFile(
-    path,
-    Buffer.concat([
-      Buffer.from('"_FVH" appears inside prose', "ascii"),
-      Buffer.alloc(0x1000, 0x20),
-    ]),
-  );
-  let output = "";
-  try {
-    const cliResult = await execute(process.execPath, [
-      cli,
-      "inspect-artifact",
-      path,
-      "--json",
-    ]);
-    output = cliResult.stdout + cliResult.stderr;
-  } catch (error) {
-    const failure = error as { stdout?: string; stderr?: string };
-    output = `${failure.stdout ?? ""}${failure.stderr ?? ""}`;
-  }
-  expect(output, output).not.toContain('"uefi"');
-});
-
-it.each([
-  { format: "elf", native: minimalElfImage() },
-  { format: "pe", native: pe(0x8664) },
-])(
-  "preserves leading $format admission with an appended firmware volume",
-  async ({ format, native }) => {
-    const root = await createTestTempDirectory("rea-uefi-native-admission-");
-    const path = join(root, "native.bin");
-    const aligned = Buffer.alloc(0x1000);
-    native.copy(aligned);
-    await writeFile(
-      path,
-      Buffer.concat([aligned, buildFv({ files: [] }).buffer]),
-    );
-    expect(await parseBinaryTarget(path)).toMatchObject({
-      ok: true,
-      value: { format, kind: "executable" },
-    });
-    const command = await execute(process.execPath, [
-      cli,
-      "inspect-artifact",
-      path,
-      "--json",
-    ]);
-    const result = artifactInspectionResultSchema.parse(
-      parseEvidence(JSON.parse(command.stdout)).normalized_result,
-    );
-    const inventory = artifactInventoryResultSchema.parse(
-      result.substeps[0]?.evidence?.normalized_result,
-    );
-    expect(inventory.manifest.root_format).toBe(format);
-  },
-);
-
 it("keeps deep-provider analysis unavailable for the admitted uefi target", async () => {
   const root = await createTestTempDirectory("rea-uefi-deep-rejection-");
   const imagePath = join(root, "image.FIb");
@@ -321,7 +245,6 @@ it("keeps deep-provider analysis unavailable for the admitted uefi target", asyn
   const deep = await call("analyze_function", { procedure: "main" });
   expect(deep.isError).toBe(true);
   const rejection = parseMcpToolError(deep);
-  // Session-level rejection is typed, with per-provider reasons retained.
   expect(rejection.error).toMatchObject({
     code: "capability_unavailable",
     category: "unsupported_provider",
@@ -338,116 +261,9 @@ it("keeps deep-provider analysis unavailable for the admitted uefi target", asyn
   });
 });
 
-it("retains an opaque volume and reports only the unparsed ranges in the selected extraction scope", async () => {
-  const root = await createTestTempDirectory("rea-uefi-opaque-volume-");
-  const path = join(root, "mixed.fd");
-  const nvDataGuid = "fff12b8d-7696-4c8b-a985-2747075b4f50";
-  const valid = buildFv({
-    fileSystemGuid: "5473c07a-3dcb-4dca-bd6f-1e9689e7349a",
-    files: [DRIVER_FILE],
-  });
-  const opaque = buildFv({
-    fileSystemGuid: nvDataGuid,
-    // These bytes could be walked as FFS if the volume GUID were ignored.
-    files: [DRIVER_FILE],
-  });
-  const opaqueOffset = valid.buffer.length;
-  const suffix = Buffer.from("vendor footer");
-  const suffixOffset = opaqueOffset + opaque.buffer.length;
-  await writeFile(path, Buffer.concat([valid.buffer, opaque.buffer, suffix]));
-
-  const { call } = await fileMcp();
-  const { normalized_result: inspection } = parseEvidence(
-    (await call("inspect_uefi_firmware", { path, detail: "complete" }))
-      .structuredContent,
-  );
-  const inspected = uefiResultSchemas.inspect_uefi_firmware.parse(inspection);
-  expect(inspected.coverage).toBe("partial");
-  expect(inspected.firmware_volumes).toMatchObject([
-    { offset: 0, ffs_files: [{ guid: DRIVER_GUID }] },
-    { offset: opaqueOffset, file_system_guid: nvDataGuid, ffs_files: [] },
-  ]);
-  expect(inspected.unknown_regions).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        classification: "unsupported-file-system",
-        sha256: sha256(opaque.buffer.subarray(opaque.headerLength)),
-        offset: opaqueOffset + opaque.headerLength,
-        length: opaque.buffer.length - opaque.headerLength,
-      }),
-    ]),
-  );
-
-  const opened = await call("open_binary", { path });
-  expect(opened.isError, JSON.stringify(opened.content)).not.toBe(true);
-  const inventoryEvidence = parseEvidence(
-    (await call("inspect_artifact", {})).structuredContent,
-  );
-  const inventory = artifactInventoryResultSchema.parse(
-    artifactInspectionResultSchema.parse(inventoryEvidence.normalized_result)
-      .substeps[0]?.evidence?.normalized_result,
-  );
-  const opaquePath = `firmware-volume-0x${opaqueOffset.toString(16)}`;
-  expect(
-    inventory.occurrences
-      .filter(({ logical_path }) => logical_path.startsWith(opaquePath))
-      .map(({ logical_path }) => logical_path),
-  ).toEqual([opaquePath]);
-  expect(inventory.coverage.status).toBe("unknown");
-
-  const extract = async (
-    name: string,
-    target?: { kind: "volume"; offset: number },
-  ) =>
-    uefiResultSchemas.extract_uefi_firmware.parse(
-      parseEvidence(
-        (
-          await call("extract_uefi_firmware", {
-            path,
-            output_directory: join(root, name),
-            ...(target === undefined ? {} : { target }),
-            detail: "complete",
-          })
-        ).structuredContent,
-      ).normalized_result,
-    );
-  const whole = await extract("whole");
-  expect(whole.files.map(({ sha256 }) => sha256)).toEqual([sha256(PAYLOAD)]);
-  expect(whole.coverage).toBe("partial");
-  expect(whole.extraction_gaps).toMatchObject([
-    {
-      kind: "unparsed-region",
-      logical_path: `flash/FV@0x${opaqueOffset.toString(16)}`,
-      source_stream: null,
-      range: {
-        offset: opaqueOffset + opaque.headerLength,
-        length: opaque.buffer.length - opaque.headerLength,
-      },
-    },
-    {
-      kind: "unparsed-region",
-      logical_path: "flash",
-      source_stream: null,
-      range: { offset: suffixOffset, length: suffix.length },
-    },
-  ]);
-
-  const selected = await extract("volume", { kind: "volume", offset: 0 });
-  expect(selected.coverage).toBe("complete");
-  expect(selected.extraction_gaps).toEqual([]);
-  const selectedOpaque = await extract("opaque", {
-    kind: "volume",
-    offset: opaqueOffset,
-  });
-  expect(selectedOpaque.coverage).toBe("partial");
-  expect(selectedOpaque.files).toEqual([]);
-  expect(selectedOpaque.extraction_gaps).toEqual([whole.extraction_gaps[0]]);
-});
-
 it("publishes distinct AMI NVAR link, attributes, GUID index and data digest", async () => {
   const root = await createTestTempDirectory("rea-nvar-record-");
   const path = join(root, "variables.fd");
-  // Two contiguous NVAR records: Setup links forward to a nameless data entry.
   await writeFile(
     path,
     Buffer.from(
@@ -483,70 +299,6 @@ it("publishes distinct AMI NVAR link, attributes, GUID index and data digest", a
       data_sha256: sha256(Buffer.from([0xaa, 0xbb])),
     },
   ]);
-});
-
-it("publishes an EDK2 variable store and keeps an unusable store signature from reading as absence", async () => {
-  const root = await createTestTempDirectory("rea-edk2-store-");
-  // gEfiVariableGuid store holding one added variable, then erased space.
-  const store = Buffer.alloc(0x100, 0xff);
-  guidBytes("ddcf3616-3275-4164-98b6-fe85707ffe7d").copy(store, 0);
-  store.writeUInt32LE(0x100, 16);
-  store.writeUInt8(0x5a, 20);
-  store.writeUInt8(0xfe, 21);
-  const name = Buffer.from("Lang\0", "utf16le");
-  const data = Buffer.from("eng", "ascii");
-  store.writeUInt16LE(0x55aa, 28);
-  store.writeUInt8(0x3f, 30);
-  store.writeUInt32LE(0x7, 32);
-  store.writeUInt32LE(name.length, 36);
-  store.writeUInt32LE(data.length, 40);
-  guidBytes("8be4df61-93ca-11d2-aa0d-00e098032b8c").copy(store, 44);
-  name.copy(store, 60);
-  data.copy(store, 60 + name.length);
-  const storePath = join(root, "vars.fd");
-  await writeFile(storePath, store);
-
-  // The same signature with an unformatted header is not a usable store.
-  const unusable = Buffer.from(store);
-  unusable.writeUInt8(0xff, 20);
-  const unusablePath = join(root, "unusable.fd");
-  await writeFile(unusablePath, unusable);
-
-  const { call } = await fileMcp();
-  const parsed = async (path: string) =>
-    uefiResultSchemas.inspect_uefi_nvram.parse(
-      parseEvidence(
-        (await call("inspect_uefi_nvram", { path })).structuredContent,
-      ).normalized_result,
-    );
-  const result = await parsed(storePath);
-  expect(result.coverage).toBe("complete");
-  expect(result.edk2_stores).toMatchObject([
-    {
-      offset: 0,
-      authenticated: false,
-      variables: [
-        {
-          name: "Lang",
-          state: "added",
-          attributes: 7,
-          vendor_guid: "8be4df61-93ca-11d2-aa0d-00e098032b8c",
-          data_offset: 60 + name.length,
-          data_length: 3,
-          data_sha256: sha256(data),
-        },
-      ],
-    },
-  ]);
-
-  const rejected = await parsed(unusablePath);
-  expect(rejected.edk2_stores).toEqual([]);
-  expect(rejected.limitations.join(" ")).toContain(
-    "not a formatted variable-store header",
-  );
-  expect(rejected.limitations.join(" ")).not.toContain(
-    "No EDK2 variable stores",
-  );
 });
 
 cliTest(

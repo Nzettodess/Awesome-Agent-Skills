@@ -1,4 +1,3 @@
-import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import {
   chmod,
@@ -26,7 +25,6 @@ import {
   XcrunCommandRunner,
   type NativeCommandRunner,
 } from "../providers/NativeCommandRunner.js";
-import { ProviderProcessSupervisor } from "../process/ProviderProcess.js";
 import type { NativeCallTracer } from "./LldbCallTracer.js";
 import { NativeMacOSProvider } from "./NativeMacOSProvider.js";
 import {
@@ -42,7 +40,12 @@ import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { invariantViolation } from "../domain/internalInvariant.js";
 import { AnalysisOutputError } from "../domain/analysisErrorCore.js";
-import { signatureInspectionFixture } from "../../tests/fixtures/nativeCommands.js";
+import {
+  exitedNativeCommandCleanupFixture,
+  signatureInspectionFixture,
+} from "../../tests/fixtures/nativeCommands.js";
+import { interceptFileCloses } from "../../tests/support/interceptFileCloses.js";
+import { interceptFileHandles } from "../../tests/support/interceptFileHandles.js";
 
 const unusedInspection = async (): Promise<never> => {
   throw new Error("Inspection must not run after failed target binding");
@@ -285,19 +288,16 @@ it("waits for an in-flight signature binding before provider close", async () =>
 it("releases retained descriptors before retrying their containing root", async () => {
   const target = await createTarget("observed", "expected");
   const resources = new ArtifactResourceScope();
-  const original = OwnedFileHandle.prototype.close;
   let blocked: OwnedFileHandle | undefined;
   let attempts = 0;
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(function (this: OwnedFileHandle) {
-      blocked ??= this;
-      if (this === blocked && ++attempts <= 2)
-        return Promise.reject(
-          new Error("controlled snapshot descriptor close failure"),
-        );
-      return original.call(this);
-    });
+  const close = interceptFileCloses(({ owner, close }) => {
+    blocked ??= owner;
+    if (owner === blocked && ++attempts <= 2)
+      return Promise.reject(
+        new Error("controlled snapshot descriptor close failure"),
+      );
+    return close();
+  });
   onTestFinished(async () => {
     close.mockRestore();
     await resources.close();
@@ -344,17 +344,14 @@ it("releases retained descriptors before retrying their containing root", async 
 it("retains the snapshot root until its failed descriptor owner confirms release", async () => {
   const target = await createTarget("observed", "expected");
   const resources = new ArtifactResourceScope();
-  const original = OwnedFileHandle.prototype.close;
   let blocked: OwnedFileHandle | undefined;
   let allowClose = false;
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(function (this: OwnedFileHandle) {
-      blocked ??= this;
-      if (this === blocked && !allowClose)
-        return Promise.reject(new Error("snapshot descriptor remains open"));
-      return original.call(this);
-    });
+  const close = interceptFileCloses(({ owner, close }) => {
+    blocked ??= owner;
+    if (owner === blocked && !allowClose)
+      return Promise.reject(new Error("snapshot descriptor remains open"));
+    return close();
+  });
   const root = await createRoot();
   const removeRoot = vi.fn(root.close);
   onTestFinished(async () => {
@@ -653,23 +650,20 @@ for (const ownerIndex of [0, 1])
       const resources = new ArtifactResourceScope();
       const controller = new AbortController();
       const reason = { stage: "descriptor-close" };
-      const original = OwnedFileHandle.prototype.close;
       let calls = 0;
       let blocked: OwnedFileHandle | undefined;
       let allowClose = false;
-      const close = vi
-        .spyOn(OwnedFileHandle.prototype, "close")
-        .mockImplementation(async function (this: OwnedFileHandle) {
-          const cancels = calls++ === ownerIndex;
-          if (cancels && cleanupFails) blocked = this;
-          try {
-            if (this === blocked && !allowClose)
-              throw new Error("controlled close failure");
-            await original.call(this);
-          } finally {
-            if (cancels) controller.abort(reason);
-          }
-        });
+      const close = interceptFileCloses(async ({ owner, close }) => {
+        const cancels = calls++ === ownerIndex;
+        if (cancels && cleanupFails) blocked = owner;
+        try {
+          if (owner === blocked && !allowClose)
+            throw new Error("controlled close failure");
+          await close();
+        } finally {
+          if (cancels) controller.abort(reason);
+        }
+      });
       onTestFinished(async () => {
         close.mockRestore();
         await resources.close();
@@ -692,7 +686,6 @@ for (const ownerIndex of [0, 1])
       expect(resolvedAnalysisError(result.error)).toMatchObject({
         _tag: "AnalysisCancelledError",
         cause: reason,
-        // The completed binding is not an observation; it stays as diagnostics.
         diagnostics: {
           snapshot_binding: {
             identity: expect.any(String),
@@ -706,14 +699,15 @@ it("keeps a physical source read failure primary when the caller also aborts", a
   const target = await createTarget("same");
   const resources = new ArtifactResourceScope();
   const controller = new AbortController();
-  const probe = await open(target.path, "r");
-  const prototype = Object.getPrototypeOf(probe) as FileHandle;
-  await probe.close();
   const failure = new Error("controlled physical read failure");
-  const read = vi.spyOn(prototype, "read").mockImplementationOnce(async () => {
-    controller.abort({ stage: "source-read" });
-    throw failure;
-  });
+  const read = interceptFileHandles(
+    "read",
+    async () => {
+      controller.abort({ stage: "source-read" });
+      throw failure;
+    },
+    { once: true },
+  );
   onTestFinished(async () => {
     read.mockRestore();
     await resources.close();
@@ -941,28 +935,9 @@ it.each(["unchanged", "cancelled", "changed"] as const)(
     const target = await createTarget("registered source bytes");
     const controller = new AbortController();
     const reason = { request: "cancel after native command failure" };
-    const process = Object.assign(new EventEmitter(), {
-      exitCode: 1,
-      signalCode: null,
-      stdout: null,
-      stderr: null,
-      kill: () => {
-        throw new Error("Exited fixture must not be signalled");
-      },
-    });
-    let mayClean = false;
-    let cleanupAttempts = 0;
-    const owner = new ProviderProcessSupervisor({
-      process,
-      ownsProcessLifetime: true,
-      cleanup: async () => {
-        cleanupAttempts++;
-        return mayClean
-          ? { cleaned: true, signaled: false }
-          : { cleaned: false, reason: "codesign worker remains owned" };
-      },
-    });
-    process.emit("close", 1, null);
+    const { owner, cleanup } = exitedNativeCommandCleanupFixture(
+      "codesign worker remains owned",
+    );
     const failure = new NativeCommandFailure(
       "codesign",
       "io",
@@ -994,7 +969,7 @@ it.each(["unchanged", "cancelled", "changed"] as const)(
       createRoot,
     ).createClient(target);
     onTestFinished(async () => {
-      mayClean = true;
+      cleanup.allowed = true;
       expect((await client.close()).ok).toBe(true);
     });
     const result = await client.execute(
@@ -1032,10 +1007,10 @@ it.each(["unchanged", "cancelled", "changed"] as const)(
     );
     expect((await client.close()).ok).toBe(false);
     expect(result.error.cleanupIncomplete).toBe(true);
-    expect(cleanupAttempts).toBe(1);
-    mayClean = true;
+    expect(cleanup.attempts).toBe(1);
+    cleanup.allowed = true;
     expect((await client.close()).ok).toBe(true);
-    expect(cleanupAttempts).toBe(2);
+    expect(cleanup.attempts).toBe(2);
     expect(result.error.cleanupIncomplete).toBe(false);
     expect(result.error.cleanupResources).toEqual([]);
   },

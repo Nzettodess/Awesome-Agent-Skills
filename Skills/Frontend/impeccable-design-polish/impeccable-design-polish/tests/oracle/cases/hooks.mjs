@@ -434,19 +434,6 @@ export default [
       { stdin: stop({ session_id: 's2' }) },
     ],
   },
-  // Grok Build camelCase envelope (#646): the per-edit pass scans and warms
-  // the session cache without remembering findings (Grok drops PostToolUse
-  // stdout), the end_turn Stop reports the full set, the observe-only
-  // shutdown fire and a stopHookActive re-entry stay silent.
-  {
-    id: 'hook-session-grok-edit-then-stop', verb: 'hook', workspace: 'hook-project', files: CACHE_FILES,
-    steps: [
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'post_tool_use', toolName: 'str_replace', toolInput: { file_path: `${WS}/src/components/Card.module.css` } } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'end_turn' } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'shutdown' } },
-      { stdin: { sessionId: 'g1', cwd: WS, hookEventName: 'stop', reason: 'end_turn', stopHookActive: true } },
-    ],
-  },
   // Codex Stop contract (#603): turn_id identifies Codex, whose Stop channel
   // is a top-level decision/block instead of hookSpecificOutput.
   {
@@ -465,6 +452,17 @@ export default [
     steps: [
       { stdin: claudeEdit('src/components/Card.module.css', { session_id: 'hm1' }) },
       { stdin: stop({ session_id: 'hm1' }) },
+    ],
+  },
+
+  // Pi: the extension forces the harness too and sends the same events, with
+  // the tool call id; it reads the top-level decision/block itself.
+  {
+    id: 'hook-session-pi-stop-decision', verb: 'hook', workspace: 'hook-project', files: CACHE_FILES,
+    env: { IMPECCABLE_HOOK_HARNESS: 'pi' },
+    steps: [
+      { stdin: claudeEdit('src/components/Card.module.css', { session_id: 'pi1', tool_use_id: 'call-1' }) },
+      { stdin: stop({ session_id: 'pi1' }) },
     ],
   },
 

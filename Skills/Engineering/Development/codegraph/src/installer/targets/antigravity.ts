@@ -60,15 +60,13 @@ import { execSync } from 'child_process';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
-import {
-  jsonDeepEqual,
-  readJsonFile,
-  writeJsonFile,
-} from './shared';
+import { writeWithFileTracking, sameConfigDestination } from './shared';
+import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function unifiedConfigDir(): string {
   return path.join(os.homedir(), '.gemini', 'config');
@@ -172,8 +170,7 @@ class AntigravityTarget implements AgentTarget {
       return { installed: false, alreadyConfigured: false };
     }
     const file = preferredMcpConfigPath();
-    const config = readJsonFile(file);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(file, true);
     // "Installed" heuristic: either the unified config dir, the legacy
     // config dir, or one of the config files exists. Antigravity creates
     // ~/.gemini/ on first launch even before MCP configs.
@@ -184,48 +181,46 @@ class AntigravityTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
+  install(loc: Location, opts: InstallOptions): WriteResult {
     if (loc !== 'global') {
       return {
         files: [],
         notes: ['Antigravity IDE has no project-local config — re-run with --location=global.'],
       };
     }
-    const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry());
-    // If the user originally installed on the legacy path and Antigravity
-    // has since migrated, strip the stale legacy entry so they don't
-    // wind up with two competing codegraph configs.
-    const legacyCleanup = cleanupLegacyEntry();
-    if (legacyCleanup) files.push(legacyCleanup);
-    return {
-      files,
-      notes: ['Restart Antigravity for MCP changes to take effect.'],
-    };
+    return writeWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry());
+      // If the user originally installed on the legacy path and Antigravity
+      // has since migrated, strip the stale legacy entry so they don't
+      // wind up with two competing codegraph configs.
+      const legacyCleanup = cleanupLegacyEntry();
+      if (legacyCleanup) files.push(legacyCleanup);
+      return ['Restart Antigravity for MCP changes to take effect.'];
+    });
   }
 
-  uninstall(loc: Location): WriteResult {
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
     if (loc !== 'global') return { files: [] };
-    const files: WriteResult['files'] = [];
+    return writeWithFileTracking(opts, (files) => {
+      // Remove from the preferred path.
+      const preferred = preferredMcpConfigPath();
 
-    // Remove from the preferred path.
-    const preferred = preferredMcpConfigPath();
-    files.push(removeCodegraphFromFile(preferred));
-
-    // Also sweep the OTHER path (legacy when preferred is unified, and
-    // vice versa) — handles the migration-half-state case where codegraph
-    // got written to one file but Antigravity now reads from the other.
-    const other = preferred === unifiedMcpConfigPath()
-      ? legacyMcpConfigPath()
-      : unifiedMcpConfigPath();
-    if (preferred !== other) {
-      const otherResult = removeCodegraphFromFile(other);
-      // Only surface the secondary file if we actually touched it —
-      // a `not-found` on a file the user never had is noise.
-      if (otherResult.action === 'removed') files.push(otherResult);
-    }
-
-    return { files };
+      // Also sweep the OTHER path (legacy when preferred is unified, and
+      // vice versa) — handles the migration-half-state case where codegraph
+      // got written to one file but Antigravity now reads from the other.
+      const other = preferred === unifiedMcpConfigPath()
+        ? legacyMcpConfigPath()
+        : unifiedMcpConfigPath();
+      const aliased = sameConfigDestination(preferred, other);
+      if (!aliased) preflightStrictServerRemoval(other);
+      files.push(removeStrictCodegraphServer(preferred));
+      if (!sameConfigDestination(preferred, other)) {
+        const otherResult = removeStrictCodegraphServer(other);
+        // Only surface the secondary file if we actually touched it —
+        // a `not-found` on a file the user never had is noise.
+        if (otherResult.action === 'removed') files.push(otherResult);
+      }
+    });
   }
 
   printConfig(loc: Location): string {
@@ -245,22 +240,8 @@ class AntigravityTarget implements AgentTarget {
 
 function writeMcpEntry(): WriteResult['files'][number] {
   const file = preferredMcpConfigPath();
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const existing = readJsonFile(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = buildAntigravityEntry();
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const action: 'created' | 'updated' =
-    before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  return upsertStrictCodegraphServer(file, buildAntigravityEntry(), () => ({ command: 'codegraph' }),
+    file === unifiedMcpConfigPath() ? legacyMcpConfigPath() : undefined);
 }
 
 /**
@@ -271,31 +252,11 @@ function writeMcpEntry(): WriteResult['files'][number] {
  * reporting, or `null` when there's nothing to clean up.
  */
 function cleanupLegacyEntry(): WriteResult['files'][number] | null {
-  if (preferredMcpConfigPath() !== unifiedMcpConfigPath()) return null;
+  const current = preferredMcpConfigPath();
   const legacy = legacyMcpConfigPath();
-  if (!fs.existsSync(legacy)) return null;
-  const config = readJsonFile(legacy);
-  if (!config.mcpServers?.codegraph) return null;
-  delete config.mcpServers.codegraph;
-  if (Object.keys(config.mcpServers).length === 0) {
-    delete config.mcpServers;
-  }
-  writeJsonFile(legacy, config);
-  return { path: legacy, action: 'removed' };
-}
-
-function removeCodegraphFromFile(file: string): WriteResult['files'][number] {
-  if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
-  const config = readJsonFile(file);
-  if (!config.mcpServers?.codegraph) return { path: file, action: 'not-found' };
-  delete config.mcpServers.codegraph;
-  if (Object.keys(config.mcpServers).length === 0) {
-    delete config.mcpServers;
-  }
-  // Leave a now-empty `{}` in place — Antigravity manages this file and
-  // a stray empty file is less surprising than a deletion.
-  writeJsonFile(file, config);
-  return { path: file, action: 'removed' };
+  if (current !== unifiedMcpConfigPath() || sameConfigDestination(current, legacy)) return null;
+  const result = removeStrictCodegraphServer(legacy);
+  return result.action === 'removed' ? result : null;
 }
 
 export const antigravityTarget: AgentTarget = new AntigravityTarget();

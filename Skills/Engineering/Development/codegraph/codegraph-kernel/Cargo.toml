@@ -15,6 +15,12 @@ napi-derive = "3"
 tree-sitter = "0.25"
 sha2 = "0.10"
 regex = "1"
+# JavaScript's regular expressions (src/jsre/, docs/design/kernel-js-semantics.md):
+# the regex crate's automata, searched in a range with the text around it
+# (lastIndex, sticky), for the patterns the translator rewrites; regress, an
+# engine written to ECMAScript's semantics on UTF-16 units, for the rest.
+regex-automata = "0.4"
+regress = { version = "0.12", features = ["utf16"] }
 
 # Grammars — MUST stay revision-matched with the wasm grammars the fallback
 # path loads (tree-sitter-wasms npm package / src/extraction/wasm/). The
@@ -46,9 +52,10 @@ tree-sitter-c-sharp = "=0.23.5"
 # wasm ships) — NEVER LANGUAGE_PHP_ONLY, which errors on leading HTML.
 tree-sitter-php = "=0.24.2"
 # swift: NOT a crate dep — the kernel compiles tree-sitter-swift 0.7.4's
-# tarball src/ itself (grammars/swift, build.rs), with the scanner patch the
-# vendored wasm needs (docs/grammars/tree-sitter-swift.md). The vendored wasm
-# is built from the same patched tarball.
+# tarball src/ itself (grammars/swift, build.rs), with the patch to its scanner
+# and to two rules of its grammar that the vendored wasm has too
+# (docs/grammars/tree-sitter-swift.md): both are built from the same patched
+# tarball.
 # r: the vendored wasm IS r-lib v1.2.0 and this crate's tarball ships both
 # generated artifacts sha-identical to the tag (parser.c 6221657347…,
 # scanner.c 1209d11076… — r checklist §Grammar prep). ABI 14 (the tag

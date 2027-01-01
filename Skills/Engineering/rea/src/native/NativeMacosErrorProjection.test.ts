@@ -6,7 +6,6 @@ import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import type { ProviderProcessSupervisor } from "../process/ProviderProcess.js";
 import type { NativeCommandCapture } from "../providers/NativeCommandRunner.js";
 import {
-  codeSignArchitectures,
   isNativeOperation,
   isNonzeroUnsignedObservation,
   nativeCommandCleanupFailure,
@@ -114,59 +113,16 @@ describe("isNonzeroUnsignedObservation", () => {
   });
 });
 
-describe("codeSignArchitectures", () => {
-  const baseTarget = {
-    kind: "executable" as const,
-    path: "/tmp/app",
-    canonicalPath: "/tmp/app",
-    size: 1024,
-    sha256: "a".repeat(64),
-    format: "mach-o" as const,
-    architecture: "arm64" as const,
-    availableArchitectures: ["arm64", "x86"] as const,
-  };
-
-  it("reports unknownSlices when universal target lacks slice inventory", () => {
-    expect(
-      codeSignArchitectures(null, {
-        ...baseTarget,
-        format: "mach-o-universal",
-        universalSlice: {
-          offset: 0,
-          size: 1024,
-        },
-      }),
-    ).toEqual({ architectures: [], unknownSlices: true });
-  });
-
-  it("deduplicates architecture names from Mach-O universal format strings", () => {
-    expect(
-      codeSignArchitectures(
-        "Mach-O universal (x86_64 arm64 x86_64)",
-        baseTarget,
-      ),
-    ).toEqual({ architectures: ["x86_64", "arm64"], unknownSlices: false });
-  });
-
-  it("maps x86 to i386 for thin Mach-O targets without thin format prefix", () => {
-    expect(codeSignArchitectures(null, baseTarget)).toEqual({
-      architectures: ["arm64", "i386"],
-      unknownSlices: false,
-    });
-  });
-
-  it("returns empty architectures for Mach-O thin format strings", () => {
-    expect(codeSignArchitectures("Mach-O thin (arm64)", baseTarget)).toEqual({
-      architectures: [],
-      unknownSlices: false,
-    });
-  });
-});
-
 describe("parseEntitlements", () => {
   it("returns null value with no limitations when no XML plist envelope exists", () => {
     expect(parseEntitlements("Executable=/app/bin\n")).toEqual({
       value: null,
+      carplay: {
+        status: "unknown",
+        entitlements: [],
+        categories: [],
+        video_supported: null,
+      },
       limitations: [],
     });
   });
@@ -178,13 +134,65 @@ describe("parseEntitlements", () => {
       '<plist version="1.0"><dict>',
       "<key>com.apple.security.app-sandbox</key><true/>",
       "<key>com.apple.security.app-sandbox</key><false/>",
+      "<key>scalars</key><array><real>nan</real><real>-0</real><real>1e999</real></array>",
       "</dict></plist>",
     ].join("\n");
     const parsed = parseEntitlements(xml);
     expect(parsed.value).toEqual({
       "com.apple.security.app-sandbox": false,
+      scalars: [
+        { $plist_type: "real", value: "nan" },
+        { $plist_type: "real", value: "-0" },
+        {
+          $plist_type: "unknown",
+          element: "real",
+          literal: "1e999",
+          reason: "unrepresentable",
+        },
+      ],
     });
-    expect(parsed.limitations.length).toBeGreaterThan(0);
+    expect(parsed.limitations).toEqual([
+      expect.stringContaining("declare a key more than once"),
+      expect.stringContaining("1 non-finite real value"),
+      expect.stringContaining("1 negative-zero real value"),
+      expect.stringContaining("1 XML scalar value"),
+    ]);
+  });
+
+  it("projects CarPlay video support from codesign entitlement XML", () => {
+    const xml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0"><dict>',
+      "<key>com.apple.developer.carplay-video</key><true/>",
+      "<key>com.apple.developer.carplay-audio</key><true/>",
+      "<key>com.apple.security.app-sandbox</key><true/>",
+      "</dict></plist>",
+    ].join("\n");
+    expect(parseEntitlements(xml).carplay).toEqual({
+      status: "observed",
+      entitlements: [
+        {
+          entitlement: "com.apple.developer.carplay-audio",
+          category: "audio",
+          deprecated: false,
+          enabled: true,
+        },
+        {
+          entitlement: "com.apple.developer.carplay-video",
+          category: "video",
+          deprecated: false,
+          enabled: true,
+        },
+      ],
+      categories: ["audio", "video"],
+      video_supported: true,
+    });
+    expect(parseEntitlements("Executable=/app/bin\n").carplay).toEqual({
+      status: "unknown",
+      entitlements: [],
+      categories: [],
+      video_supported: null,
+    });
   });
 });
 

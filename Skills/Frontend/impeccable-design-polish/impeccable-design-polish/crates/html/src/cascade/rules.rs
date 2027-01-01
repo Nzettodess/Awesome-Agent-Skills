@@ -62,6 +62,9 @@
 //!   style rule's block (`a { &:hover {...} }`) are not collected: the JS
 //!   only walks top-level and at-rule-nested `Rule` nodes and only reads
 //!   `Declaration` children.
+//! - **Layer order (a deliberate divergence).** The JS read through `@layer`
+//!   as if the block were not there. Each rule now carries the rank of its
+//!   layer ([`LayerOrder`]), which the cascade sorts by before specificity.
 //! - **Empty / whitespace-only stylesheets, CDO/CDC (`<!--` `-->`), and
 //!   `/*! */` comments** contribute nothing.
 //! - Selectors are split on top-level commas of the *generated* prelude
@@ -79,6 +82,7 @@ use super::shorthand::{
     background_longhands, expand_static_box_values, expand_static_declaration, Expanded,
 };
 use super::values::split_css_tokens;
+use cssparser::{ParseError, Parser, ParserInput, Token};
 use impeccable_common::jsp;
 use impeccable_core::js;
 use indexmap::IndexMap;
@@ -88,10 +92,12 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 /// The cascade metadata carried by a specified declaration
-/// (`{ important, specificity, order, inline }`).
+/// (`{ important, specificity, order, inline }`, plus the rank of its
+/// cascade layer, see [`LayerOrder`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclMeta {
     pub important: bool,
+    pub layer: usize,
     pub specificity: [u32; 3],
     pub order: i64,
     pub inline: bool,
@@ -107,6 +113,8 @@ pub struct SpecifiedDecl {
     pub prop: String,
     pub value: String,
     pub shorthand_reset: bool,
+    /// A block-spacing shorthand's side, selected after `var()` resolves.
+    pub logical_pair_side: Option<usize>,
 }
 
 /// JS: css-cascade.mjs#compareStaticPriority(a, b)
@@ -120,6 +128,10 @@ pub fn compare_static_priority(a: Option<&DeclMeta>, b: &DeclMeta) -> bool {
     }
     if b.inline != a.inline {
         return b.inline;
+    }
+    // The later layer wins, or the earlier one between `!important`s.
+    if b.layer != a.layer {
+        return (b.layer > a.layer) != b.important;
     }
     for i in 0..3 {
         if b.specificity[i] != a.specificity[i] {
@@ -418,11 +430,22 @@ pub fn apply_static_declaration<K: Hash + Eq + Clone>(
     value: &str,
     meta: &DeclMeta,
 ) {
-    // A logical inline border, padding or margin is the physical side it
-    // lands on in a left-to-right page: `border-inline-start` is
-    // `border-left`. Each form says whether its two-side property takes a
-    // start/end pair: `border-inline-width: 0 4px` and `margin-inline: 0 auto`
-    // do, while the `border-inline` shorthand gives both sides one value.
+    apply_static_declaration_with_pair_side(specified, node, prop, value, meta, None);
+}
+
+fn apply_static_declaration_with_pair_side<K: Hash + Eq + Clone>(
+    specified: &mut SpecifiedStore<K>,
+    node: K,
+    prop: &str,
+    value: &str,
+    meta: &DeclMeta,
+    logical_pair_side: Option<usize>,
+) {
+    // Logical spacing uses the physical sides of horizontal, left-to-right
+    // writing: `border-inline-start` is `border-left`, and `padding-block`
+    // reaches the top and bottom. Each form says whether its two-side
+    // property takes a start/end pair: `border-inline-width: 0 4px` and
+    // `margin-inline: 0 auto` do, while `border-inline` gives both sides one value.
     const BORDER: &[(&str, bool)] = &[("", false), ("-width", true), ("-style", true), ("-color", true)];
     const PAIR: &[(&str, bool)] = &[("", true)];
     let lower = js::to_lower_case(prop);
@@ -436,14 +459,30 @@ pub fn apply_static_declaration<K: Hash + Eq + Clone>(
         ("margin-inline-start", &["margin-left"][..], PAIR),
         ("margin-inline-end", &["margin-right"][..], PAIR),
         ("margin-inline", &["margin-left", "margin-right"][..], PAIR),
+        ("padding-block-start", &["padding-top"][..], PAIR),
+        ("padding-block-end", &["padding-bottom"][..], PAIR),
+        ("padding-block", &["padding-top", "padding-bottom"][..], PAIR),
+        ("margin-block-start", &["margin-top"][..], PAIR),
+        ("margin-block-end", &["margin-bottom"][..], PAIR),
+        ("margin-block", &["margin-top", "margin-bottom"][..], PAIR),
     ] {
         if let Some(rest) = lower.strip_prefix(logical) {
             if let Some(&(_, takes_pair)) = forms.iter().find(|(suffix, _)| *suffix == rest) {
                 let parts = split_css_tokens(value);
-                let pair = physical.len() == 2 && takes_pair && parts.len() == 2;
+                // A variable can expand to both values; splitting its tokens
+                // now would copy the first resolved length onto both sides.
+                let block_pair = matches!(logical, "padding-block" | "margin-block");
+                let deferred_pair = block_pair && value.contains("var(");
+                if block_pair && !deferred_pair && !(1..=2).contains(&parts.len()) {
+                    return;
+                }
+                let pair = physical.len() == 2 && takes_pair && parts.len() == 2 && !deferred_pair;
                 for (i, side) in physical.iter().enumerate() {
                     let v = if pair { parts[i].as_str() } else { value };
-                    apply_static_declaration(specified, node.clone(), &format!("{side}{rest}"), v, meta);
+                    apply_static_declaration_with_pair_side(
+                        specified, node.clone(), &format!("{side}{rest}"), v, meta,
+                        deferred_pair.then_some(i),
+                    );
                 }
                 return;
             }
@@ -474,6 +513,7 @@ pub fn apply_static_declaration<K: Hash + Eq + Clone>(
                 prop: expanded_prop.clone(),
                 value: expanded_value,
                 shorthand_reset,
+                logical_pair_side,
             };
             map.insert(expanded_prop, next);
         }
@@ -585,12 +625,119 @@ pub struct RuleDecl {
 pub struct CssRule {
     pub selector: String,
     pub declarations: Vec<RuleDecl>,
+    /// The rank of the rule's cascade layer, highest for unlayered rules
+    /// (see [`LayerOrder`]).
+    pub layer: usize,
     pub specificity: [u32; 3],
     pub order: i64,
     pub is_hover: bool,
     /// The state-stripped selector for :hover rules (`None` when the rule
     /// is not a hover rule or the stripped selector is unusable).
     pub match_selector: Option<String>,
+}
+
+/// The cascade layers a page declares, ordered by the first mention of each
+/// name across all its sheets. Layer 0 stands for the unlayered rules, and
+/// every other layer sits under its parent.
+#[derive(Debug)]
+pub struct LayerOrder {
+    children: Vec<Vec<usize>>,
+    named: HashMap<(usize, String), usize>,
+}
+
+impl Default for LayerOrder {
+    fn default() -> Self {
+        LayerOrder {
+            children: vec![Vec::new()],
+            named: HashMap::new(),
+        }
+    }
+}
+
+impl LayerOrder {
+    /// Adds the layers an `@layer` prelude names under `parent` and returns
+    /// the last one, or `None` for a prelude a browser drops the rule over. A
+    /// block names one layer at most; without a name it opens an anonymous one.
+    fn declare(&mut self, parent: usize, prelude: Option<&Node>, block: bool) -> Option<usize> {
+        let names = match prelude {
+            Some(Node::Raw { value }) => layer_names(value)?,
+            _ => Vec::new(),
+        };
+        if block && names.len() > 1 {
+            return None;
+        }
+        let mut last = None;
+        for name in names {
+            let mut layer = parent;
+            for part in name {
+                let key = (layer, part);
+                layer = match self.named.get(&key) {
+                    Some(&known) => known,
+                    None => {
+                        let new = self.add(layer);
+                        self.named.insert(key, new);
+                        new
+                    }
+                };
+            }
+            last = Some(layer);
+        }
+        Some(last.unwrap_or_else(|| self.add(parent)))
+    }
+
+    fn add(&mut self, parent: usize) -> usize {
+        let layer = self.children.len();
+        self.children.push(Vec::new());
+        self.children[parent].push(layer);
+        layer
+    }
+
+    /// Turns the layer each rule was collected in into that layer's rank,
+    /// weakest first. A layer's own rules outrank its sublayers, so the
+    /// unlayered rules come last. Walked from the strongest down, without
+    /// recursion: `@layer a.a.a...` nests as deep as the file likes.
+    pub fn rank(&self, rules: &mut [CssRule]) {
+        let mut ranks = vec![0; self.children.len()];
+        let mut above = ranks.len();
+        let mut stack = vec![0];
+        while let Some(layer) = stack.pop() {
+            above -= 1;
+            ranks[layer] = above;
+            stack.extend(&self.children[layer]);
+        }
+        for rule in rules {
+            rule.layer = ranks[rule.layer];
+        }
+    }
+}
+
+/// The names in an `@layer` prelude, each split at its dots (`a, b.c`), or
+/// `None` when one of them is malformed.
+fn layer_names(prelude: &str) -> Option<Vec<Vec<String>>> {
+    let mut input = ParserInput::new(prelude);
+    let mut input = Parser::new(&mut input);
+    if input.is_exhausted() {
+        return Some(Vec::new());
+    }
+    input.parse_comma_separated(layer_name).ok()
+}
+
+/// One dotted name. No space may stand around its dots.
+fn layer_name<'i>(input: &mut Parser<'i, '_>) -> Result<Vec<String>, ParseError<'i, ()>> {
+    let mut parts = vec![input.expect_ident()?.to_string()];
+    while input
+        .try_parse(|i| match i.next_including_whitespace() {
+            Ok(Token::Delim('.')) => Ok(()),
+            _ => Err(()),
+        })
+        .is_ok()
+    {
+        match input.next_including_whitespace()? {
+            Token::Ident(part) => parts.push(part.to_string()),
+            _ => return Err(input.new_custom_error(())),
+        }
+    }
+    Ok(parts)
 }
 
 static HOVER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i):hover(?-u:\b)").expect("HOVER_RE"));
@@ -641,17 +788,24 @@ fn star_empty_compounds(s: &str) -> String {
 
 /// JS: css-cascade.mjs#collectStaticCssRules(cssText, csstree)
 pub fn collect_static_css_rules(css_text: &str) -> Vec<CssRule> {
-    collect_static_css_rules_from(css_text, 0, None)
+    let mut layers = LayerOrder::default();
+    let mut rules = collect_static_css_rules_from(css_text, 0, None, &mut layers);
+    layers.rank(&mut rules);
+    rules
 }
 
 /// `collect_static_css_rules` for one stretch of a page's CSS: `order_start`
 /// continues the cascade order of the stretches before it, and `url_base`,
 /// set for a stylesheet linked from another directory, resolves that sheet's
-/// relative `url()`s against the sheet (see [`UrlBase`]).
+/// relative `url()`s against the sheet (see [`UrlBase`]). `layers` is shared
+/// by the stretches of one page; the rules leave here with the layer they sit
+/// in, and the caller ranks them once every stretch is read
+/// ([`LayerOrder::rank`]).
 pub fn collect_static_css_rules_from(
     css_text: &str,
     order_start: i64,
     url_base: Option<&UrlBase>,
+    layers: &mut LayerOrder,
 ) -> Vec<CssRule> {
     let mut rules: Vec<CssRule> = Vec::new();
     let ast = match csstree::parse_stylesheet(css_text) {
@@ -662,7 +816,7 @@ pub fn collect_static_css_rules_from(
     let Node::StyleSheet { children } = &ast else {
         return rules;
     };
-    walk_list(children, &[], &mut rules, &mut order, url_base);
+    walk_list(children, &[], &mut rules, &mut order, url_base, layers);
     rules
 }
 
@@ -755,13 +909,556 @@ fn rebase_urls(node: &Node, base: &UrlBase) -> Option<Node> {
     }
 }
 
+const MAX_NESTING_DEPTH: usize = 64;
+const MAX_NESTED_SELECTOR_BYTES: usize = 4096;
+const MAX_NESTED_SELECTORS: usize = 64;
+
+#[derive(Clone)]
+struct ResolvedSelector {
+    selector: String,
+    /// Overrides `static_specificity(&self.selector)` for nested rules so
+    /// generated `:is(...)` wrappers and partitioned hover/resting parent lists
+    /// keep CSS Nesting Level 1 specificity (highest-specificity parent branch).
+    specificity: Option<[u32; 3]>,
+}
+
+fn add_specificity(a: [u32; 3], b: [u32; 3]) -> [u32; 3] {
+    [
+        a[0].saturating_add(b[0]),
+        a[1].saturating_add(b[1]),
+        a[2].saturating_add(b[2]),
+    ]
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_quote: Option<char> = None;
+    let mut bracket_depth: usize = 0;
+    let mut prev_escape = false;
+    for (rel, ch) in s[open_idx..].char_indices() {
+        if prev_escape {
+            prev_escape = false;
+            continue;
+        }
+        if ch == '\\' {
+            prev_escape = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' if bracket_depth == 0 => depth += 1,
+            ')' if bracket_depth == 0 => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn nested_child_specificity(selector: &str, parent_spec: [u32; 3], depth: usize) -> [u32; 3] {
+    if depth >= MAX_NESTING_DEPTH {
+        return static_specificity(selector);
+    }
+    let mut remainder = String::with_capacity(selector.len());
+    let mut extra = [0u32; 3];
+    let mut i = 0;
+    let mut in_quote: Option<char> = None;
+    let mut bracket_depth: usize = 0;
+    let mut prev_escape = false;
+    while i < selector.len() {
+        let ch = selector[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if prev_escape {
+            remainder.push(ch);
+            prev_escape = false;
+            i += ch_len;
+            continue;
+        }
+        if ch == '\\' {
+            remainder.push(ch);
+            prev_escape = true;
+            i += ch_len;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            remainder.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            in_quote = Some(ch);
+            remainder.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch == '[' {
+            bracket_depth += 1;
+            remainder.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            remainder.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if bracket_depth == 0 && ch == '&' {
+            extra = add_specificity(extra, parent_spec);
+            remainder.push(' ');
+            i += ch_len;
+            continue;
+        }
+        if bracket_depth == 0 && ch == ':' && (i == 0 || selector.as_bytes()[i - 1] != b':') {
+            let rest = &selector[i + 1..];
+            let matched = if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("where(") {
+                Some((6usize, true))
+            } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("is(") {
+                Some((3usize, false))
+            } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("not(") {
+                Some((4usize, false))
+            } else {
+                None
+            };
+            if let Some((prefix_len, is_where)) = matched {
+                let open_idx = i + 1 + prefix_len - 1;
+                if let Some(close_idx) = find_matching_paren(selector, open_idx) {
+                    if !is_where {
+                        let inner = &selector[open_idx + 1..close_idx];
+                        let arg_max = super::values::split_css_list(inner)
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .map(|arg| nested_child_specificity(&arg, parent_spec, depth + 1))
+                            .max()
+                            .unwrap_or([0, 0, 0]);
+                        extra = add_specificity(extra, arg_max);
+                    }
+                    remainder.push(' ');
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        remainder.push(ch);
+        i += ch_len;
+    }
+    add_specificity(extra, static_specificity(&remainder))
+}
+
+fn is_simple_compound_selector(selector: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let mut bracket_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut prev_escape = false;
+    for ch in selector.chars() {
+        if prev_escape {
+            prev_escape = false;
+            continue;
+        }
+        if ch == '\\' {
+            prev_escape = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            c if bracket_depth == 0 && paren_depth == 0 => {
+                if c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~' | ',') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+enum AmpersandReplace {
+    Replaced(String),
+    NotFound,
+    Overflow,
+}
+
+fn replace_nesting_ampersand(selector: &str, parent_ref: &str) -> AmpersandReplace {
+    let cap = selector
+        .len()
+        .saturating_add(parent_ref.len())
+        .min(MAX_NESTED_SELECTOR_BYTES);
+    let mut out = String::with_capacity(cap);
+    let mut replaced = false;
+    let mut in_quote: Option<char> = None;
+    let mut bracket_depth: usize = 0;
+    let mut prev_escape = false;
+    let mut prev_char: Option<char> = None;
+    // A bare type or universal selector (e.g. `p`, `div.card`, `*`) cannot be
+    // concatenated immediately after another compound token (`p&`, `.a&`,
+    // `[data-x]&`, `&&`) without merging identifiers or forming invalid CSS.
+    let parent_starts_with_type_or_star = !parent_ref.starts_with(['.', '#', '[', ':']);
+    for ch in selector.chars() {
+        if prev_escape {
+            if out.len().saturating_add(ch.len_utf8()) > MAX_NESTED_SELECTOR_BYTES {
+                return AmpersandReplace::Overflow;
+            }
+            out.push(ch);
+            prev_escape = false;
+            prev_char = Some(ch);
+            continue;
+        }
+        if ch == '\\' {
+            if out.len().saturating_add(1) > MAX_NESTED_SELECTOR_BYTES {
+                return AmpersandReplace::Overflow;
+            }
+            out.push(ch);
+            prev_escape = true;
+            prev_char = Some(ch);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if out.len().saturating_add(ch.len_utf8()) > MAX_NESTED_SELECTOR_BYTES {
+                return AmpersandReplace::Overflow;
+            }
+            out.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            prev_char = Some(ch);
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                if out.len().saturating_add(1) > MAX_NESTED_SELECTOR_BYTES {
+                    return AmpersandReplace::Overflow;
+                }
+                in_quote = Some(ch);
+                out.push(ch);
+            }
+            '[' => {
+                if out.len().saturating_add(1) > MAX_NESTED_SELECTOR_BYTES {
+                    return AmpersandReplace::Overflow;
+                }
+                bracket_depth += 1;
+                out.push(ch);
+            }
+            ']' => {
+                if out.len().saturating_add(1) > MAX_NESTED_SELECTOR_BYTES {
+                    return AmpersandReplace::Overflow;
+                }
+                bracket_depth = bracket_depth.saturating_sub(1);
+                out.push(ch);
+            }
+            '&' if bracket_depth == 0 => {
+                let joins_preceding = prev_char.is_some_and(|c| {
+                    !c.is_ascii_whitespace() && !matches!(c, '>' | '+' | '~' | ',' | '(')
+                });
+                if joins_preceding && parent_starts_with_type_or_star {
+                    // `:is(` (4) + parent_ref + `)` (1)
+                    if out.len().saturating_add(parent_ref.len()).saturating_add(5)
+                        > MAX_NESTED_SELECTOR_BYTES
+                    {
+                        return AmpersandReplace::Overflow;
+                    }
+                    out.push_str(":is(");
+                    out.push_str(parent_ref);
+                    out.push(')');
+                } else {
+                    if out.len().saturating_add(parent_ref.len()) > MAX_NESTED_SELECTOR_BYTES {
+                        return AmpersandReplace::Overflow;
+                    }
+                    out.push_str(parent_ref);
+                }
+                replaced = true;
+            }
+            _ => {
+                if out.len().saturating_add(ch.len_utf8()) > MAX_NESTED_SELECTOR_BYTES {
+                    return AmpersandReplace::Overflow;
+                }
+                out.push(ch);
+            }
+        }
+        prev_char = Some(ch);
+    }
+    if replaced {
+        AmpersandReplace::Replaced(out)
+    } else {
+        AmpersandReplace::NotFound
+    }
+}
+
+fn format_parent_ref(group: &[&str]) -> Option<String> {
+    if group.is_empty() {
+        return None;
+    }
+    if group.len() == 1 && is_simple_compound_selector(group[0]) {
+        if group[0].len() > MAX_NESTED_SELECTOR_BYTES {
+            return None;
+        }
+        return Some(group[0].to_string());
+    }
+    // `:is(` (4) + joined selectors + `)` (1)
+    let mut total: usize = 5;
+    for (idx, sel) in group.iter().enumerate() {
+        if idx > 0 {
+            total = total.saturating_add(2);
+        }
+        total = total.saturating_add(sel.len());
+        if total > MAX_NESTED_SELECTOR_BYTES {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(total);
+    out.push_str(":is(");
+    for (idx, sel) in group.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(sel);
+    }
+    out.push(')');
+    Some(out)
+}
+
+fn resolve_nested_selectors(
+    parent_selectors: &[ResolvedSelector],
+    raw_selector_text: &str,
+) -> Vec<ResolvedSelector> {
+    let children: Vec<String> = super::values::split_css_list(raw_selector_text)
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parent_selectors.is_empty() {
+        return children
+            .into_iter()
+            .map(|selector| ResolvedSelector {
+                selector,
+                specificity: None,
+            })
+            .collect();
+    }
+    let parent_max_spec = parent_selectors
+        .iter()
+        .map(|p| {
+            p.specificity
+                .unwrap_or_else(|| nested_child_specificity(&p.selector, [0, 0, 0], 0))
+        })
+        .max()
+        .unwrap_or([0, 0, 0]);
+
+    // Partition resting vs. `:hover` parents so mixed lists like
+    // `.card:hover, .panel { p { ... } }` do not mark `.panel p` hover-only.
+    let mut resting: Vec<&str> = Vec::new();
+    let mut hovered: Vec<&str> = Vec::new();
+    for p in parent_selectors {
+        if HOVER_RE.is_match(&p.selector) {
+            hovered.push(&p.selector);
+        } else {
+            resting.push(&p.selector);
+        }
+    }
+    let mut parent_refs: Vec<String> = Vec::new();
+    if !resting.is_empty() {
+        if let Some(r) = format_parent_ref(&resting) {
+            parent_refs.push(r);
+        }
+    }
+    if !hovered.is_empty() {
+        if let Some(h) = format_parent_ref(&hovered) {
+            parent_refs.push(h);
+        }
+    }
+
+    let mut resolved: Vec<ResolvedSelector> = Vec::new();
+    for child in &children {
+        for parent_ref in &parent_refs {
+            if resolved.len() >= MAX_NESTED_SELECTORS {
+                return resolved;
+            }
+            match replace_nesting_ampersand(child, parent_ref) {
+                AmpersandReplace::Replaced(expanded) => {
+                    let spec = nested_child_specificity(child, parent_max_spec, 0);
+                    resolved.push(ResolvedSelector {
+                        selector: expanded,
+                        specificity: Some(spec),
+                    });
+                }
+                AmpersandReplace::NotFound => {
+                    let needed = parent_ref.len().saturating_add(1).saturating_add(child.len());
+                    if needed <= MAX_NESTED_SELECTOR_BYTES {
+                        let spec = add_specificity(
+                            parent_max_spec,
+                            nested_child_specificity(child, [0, 0, 0], 0),
+                        );
+                        resolved.push(ResolvedSelector {
+                            selector: format!("{parent_ref} {child}"),
+                            specificity: Some(spec),
+                        });
+                    }
+                }
+                AmpersandReplace::Overflow => {}
+            }
+        }
+    }
+    resolved
+}
+
+fn emit_rules_for_selectors(
+    selectors: &[ResolvedSelector],
+    layer: usize,
+    declarations: Vec<RuleDecl>,
+    rules: &mut Vec<CssRule>,
+    order: &mut i64,
+) {
+    for entry in selectors {
+        let selector = &entry.selector;
+        if selector.is_empty() {
+            continue;
+        }
+        // :hover rules can't be matched statically as-is (no
+        // interaction state), but they carry real cascade weight
+        // while hovered. Tag them and record a state-stripped
+        // selector so the hover pass can find their targets;
+        // specificity stays computed from the ORIGINAL selector
+        // (per CSS, :hover counts as a class).
+        let is_hover = HOVER_RE.is_match(selector);
+        let mut match_selector: Option<String> = None;
+        if is_hover {
+            let stripped = HOVER_RE.replace_all(selector, "");
+            let stripped = js::trim(&stripped).to_string();
+            if stripped.is_empty() || TRAILING_COMBINATOR_RE.is_match(&stripped) {
+                match_selector = None;
+            } else {
+                match_selector = Some(star_empty_compounds(&stripped));
+            }
+        }
+        let specificity = entry
+            .specificity
+            .unwrap_or_else(|| static_specificity(selector));
+        rules.push(CssRule {
+            selector: selector.clone(),
+            declarations: declarations.clone(),
+            layer,
+            specificity,
+            order: *order,
+            is_hover,
+            match_selector,
+        });
+        *order += 1;
+    }
+}
+
+fn push_declaration(
+    declarations: &mut Vec<RuleDecl>,
+    important: &Important,
+    property: &str,
+    value: &Node,
+    url_base: Option<&UrlBase>,
+) {
+    let rebased = url_base.and_then(|base| rebase_urls(value, base));
+    let generated = csstree::generate_declaration_value(rebased.as_ref().unwrap_or(value));
+    declarations.push(RuleDecl {
+        prop: property.to_string(),
+        value: js::trim(&generated).to_string(),
+        important: matches!(important, Important::Yes | Important::Other(_)),
+    });
+}
+
 fn walk_list(
     list: &[Node],
     at_rule_stack: &[String],
     rules: &mut Vec<CssRule>,
     order: &mut i64,
     url_base: Option<&UrlBase>,
+    layers: &mut LayerOrder,
 ) {
+    walk_list_nested(list, at_rule_stack, 0, &[], rules, order, url_base, layers, 0);
+}
+
+fn walk_style_children(
+    children: &[Node],
+    at_rule_stack: &[String],
+    layer: usize,
+    selectors: &[ResolvedSelector],
+    emit_if_empty: bool,
+    rules: &mut Vec<CssRule>,
+    order: &mut i64,
+    url_base: Option<&UrlBase>,
+    layers: &mut LayerOrder,
+    depth: usize,
+) {
+    if depth >= MAX_NESTING_DEPTH {
+        return;
+    }
+    let mut pending: Vec<RuleDecl> = Vec::new();
+    let mut saw_nested = false;
+    for child in children {
+        match child {
+            Node::Declaration {
+                important,
+                property,
+                value,
+            } => push_declaration(&mut pending, important, property, value, url_base),
+            Node::Rule { .. } | Node::Atrule { .. } => {
+                if !pending.is_empty() {
+                    emit_rules_for_selectors(selectors, layer, std::mem::take(&mut pending), rules, order);
+                }
+                saw_nested = true;
+                walk_list_nested(
+                    std::slice::from_ref(child),
+                    at_rule_stack,
+                    layer,
+                    selectors,
+                    rules,
+                    order,
+                    url_base,
+                    layers,
+                    depth + 1,
+                );
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() || (emit_if_empty && !saw_nested) {
+        emit_rules_for_selectors(selectors, layer, pending, rules, order);
+    }
+}
+
+fn walk_list_nested(
+    list: &[Node],
+    at_rule_stack: &[String],
+    layer: usize,
+    parent_selectors: &[ResolvedSelector],
+    rules: &mut Vec<CssRule>,
+    order: &mut i64,
+    url_base: Option<&UrlBase>,
+    layers: &mut LayerOrder,
+    depth: usize,
+) {
+    if depth >= MAX_NESTING_DEPTH {
+        return;
+    }
     for node in list {
         match node {
             Node::Rule { prelude, block } => {
@@ -773,73 +1470,82 @@ fn walk_list(
                 }
                 let selector_text = csstree::generate(prelude);
                 let selector_text = js::trim(&selector_text);
-                let mut declarations: Vec<RuleDecl> = Vec::new();
-                if let Node::Block { children } = &**block {
-                    for child in children {
-                        if let Node::Declaration {
-                            important,
-                            property,
-                            value,
-                        } = child
-                        {
-                            let rebased = url_base.and_then(|base| rebase_urls(value, base));
-                            let generated =
-                                csstree::generate_declaration_value(rebased.as_ref().unwrap_or(value));
-                            declarations.push(RuleDecl {
-                                prop: property.clone(),
-                                value: js::trim(&generated).to_string(),
-                                important: matches!(
-                                    important,
-                                    Important::Yes | Important::Other(_)
-                                ),
-                            });
-                        }
-                    }
+                let own_selectors = resolve_nested_selectors(parent_selectors, selector_text);
+                if own_selectors.is_empty() {
+                    continue;
                 }
-                for selector in super::values::split_css_list(selector_text) {
-                    if selector.is_empty() {
-                        continue;
-                    }
-                    // :hover rules can't be matched statically as-is (no
-                    // interaction state), but they carry real cascade weight
-                    // while hovered. Tag them and record a state-stripped
-                    // selector so the hover pass can find their targets;
-                    // specificity stays computed from the ORIGINAL selector
-                    // (per CSS, :hover counts as a class).
-                    let is_hover = HOVER_RE.is_match(&selector);
-                    let mut match_selector: Option<String> = None;
-                    if is_hover {
-                        let stripped = HOVER_RE.replace_all(&selector, "");
-                        let stripped = js::trim(&stripped).to_string();
-                        if stripped.is_empty() || TRAILING_COMBINATOR_RE.is_match(&stripped) {
-                            match_selector = None;
-                        } else {
-                            match_selector = Some(star_empty_compounds(&stripped));
-                        }
-                    }
-                    let specificity = static_specificity(&selector);
-                    rules.push(CssRule {
-                        selector,
-                        declarations: declarations.clone(),
-                        specificity,
-                        order: *order,
-                        is_hover,
-                        match_selector,
-                    });
-                    *order += 1;
+                if let Node::Block { children } = &**block {
+                    walk_style_children(
+                        children,
+                        at_rule_stack,
+                        layer,
+                        &own_selectors,
+                        parent_selectors.is_empty(),
+                        rules,
+                        order,
+                        url_base,
+                        layers,
+                        depth,
+                    );
+                } else if parent_selectors.is_empty() {
+                    emit_rules_for_selectors(&own_selectors, layer, Vec::new(), rules, order);
+                }
+            }
+            // `@layer a, b;` sets the order at the top level; inside a style
+            // rule it is invalid.
+            Node::Atrule {
+                name,
+                prelude,
+                block: None,
+            } => {
+                if parent_selectors.is_empty() && js::to_lower_case(name) == "layer" {
+                    layers.declare(layer, prelude.as_deref(), false);
                 }
             }
             Node::Atrule {
                 name,
+                prelude,
                 block: Some(block),
-                ..
             } => {
                 let lower = js::to_lower_case(name);
+                let layer = if lower == "layer" {
+                    match layers.declare(layer, prelude.as_deref(), true) {
+                        Some(layer) => layer,
+                        None => continue,
+                    }
+                } else {
+                    layer
+                };
                 if lower == "media" || lower == "supports" || lower == "layer" {
                     if let Node::Block { children } = &**block {
                         let mut stack: Vec<String> = at_rule_stack.to_vec();
                         stack.push(lower);
-                        walk_list(children, &stack, rules, order, url_base);
+                        if parent_selectors.is_empty() {
+                            walk_list_nested(
+                                children,
+                                &stack,
+                                layer,
+                                &[],
+                                rules,
+                                order,
+                                url_base,
+                                layers,
+                                depth + 1,
+                            );
+                        } else {
+                            walk_style_children(
+                                children,
+                                &stack,
+                                layer,
+                                parent_selectors,
+                                false,
+                                rules,
+                                order,
+                                url_base,
+                                layers,
+                                depth + 1,
+                            );
+                        }
                     }
                 }
             }

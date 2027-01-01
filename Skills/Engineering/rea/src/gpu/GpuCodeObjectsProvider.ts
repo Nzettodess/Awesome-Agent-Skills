@@ -81,7 +81,7 @@ const gpuResourceConstraint = (
       ? { minimum_report_bytes: primary.minimumReportBytes }
       : {}),
   };
-  const { name, maximum, required } = primary.failure.limit;
+  const { name, maximum, required, lowerBound } = primary.failure.limit;
   const requiredValue =
     required !== undefined && required <= BigInt(Number.MAX_SAFE_INTEGER)
       ? Number(required)
@@ -93,12 +93,23 @@ const gpuResourceConstraint = (
       retryable: false,
       limit: nativeStructureLimit(maximum),
     });
-  if (parameter !== undefined)
+  if (parameter !== undefined) {
+    const limit = gpuCodeObjectsBudgetLimit(parameter, maximum, requiredValue);
+    const minimum = required ?? lowerBound;
+    if (minimum !== undefined && minimum > limit.maximum)
+      return parseLimitConstraint(OPERATION, "memory", primary, {
+        reportedLimitContext,
+        ...fixedAllowanceOptions(`${parameter} maximum`, "parser", {
+          limit: limit.maximum,
+          unit: limit.unit,
+        }),
+      });
     return parseLimitConstraint(OPERATION, "memory", primary, {
       reportedLimitContext,
       retryable: false,
-      limit: gpuCodeObjectsBudgetLimit(parameter, maximum, requiredValue),
+      limit,
     });
+  }
   if (
     name === GPU_CONTAINER_NESTING_LIMIT ||
     name === GPU_AMD_METADATA_DEPTH_LIMIT
@@ -121,7 +132,6 @@ const gpuResourceConstraint = (
   });
 };
 
-/** One admitted descriptor and bounded report at a time; retained cleanup blocks new work. */
 export class GpuCodeObjectsProvider implements GpuCodeObjectsPort {
   readonly identity = GPU_CODE_OBJECTS_PROVIDER_IDENTITY;
   readonly #resources = new ArtifactResourceScope();
@@ -161,23 +171,23 @@ export class GpuCodeObjectsProvider implements GpuCodeObjectsPort {
     let progress: { inventory: GpuInventory; size: number } | undefined;
     try {
       return ok(
-        await this.#resources.run(() =>
-          withArtifactRegularFile(
-            input.path,
-            this.#resources,
-            options?.signal,
-            ({ handle: file }) =>
-              this.#read(file, input, budgets, options?.signal, (value) => {
-                progress = value;
-              }),
-          ),
+        await this.#resources.run(
+          () =>
+            withArtifactRegularFile(
+              input.path,
+              this.#resources,
+              options?.signal,
+              ({ handle: file }) =>
+                this.#read(file, input, budgets, options?.signal, (value) => {
+                  progress = value;
+                }),
+            ),
+          options?.signal,
         ),
       );
     } catch (cause) {
       const providerId = this.identity.id;
       const { cause: primary, origin } = artifactFilePrimaryFacts(cause);
-      // Malformed and truncated bytes are a malformed target; unsupported
-      // bytes are an unsupported target, as for every other format parser.
       const formatFailure = parseFailureAnalysisError(
         OPERATION,
         input.path,
@@ -264,10 +274,7 @@ export class GpuCodeObjectsProvider implements GpuCodeObjectsPort {
             ),
           },
         );
-      }
-      // Other coded I/O failures remain host failures; descriptor pressure
-      // is occupied host capacity.
-      else
+      } else
         error =
           hostDescriptorPressure(OPERATION, primary, { path: input.path }) ??
           new ProviderAdapterError(providerId, OPERATION, {
@@ -287,7 +294,6 @@ export class GpuCodeObjectsProvider implements GpuCodeObjectsPort {
       }
       const completed = artifactFileCompletion(cause);
       if (completed !== undefined) {
-        // The descriptor owner retains observations even when its final close fails.
         const report = gpuCodeObjectsSchema.safeParse(completed.value);
         if (report.success)
           error.retainPartialObservation(

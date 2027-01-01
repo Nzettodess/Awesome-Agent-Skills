@@ -25,8 +25,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Node as SyntaxNode, TreeCursor } from 'web-tree-sitter';
 import CodeGraph from '../src/index';
 import { LONGEST_NAME_RUN, MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../src/file-limits';
+import { cExtractor, cppExtractor } from '../src/extraction/languages/c-cpp';
+import { getParser, loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { tryKernelExtract } from '../src/extraction/kernel';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
+import { cobolExtractor } from '../src/extraction/languages/cobol';
 import type { Node } from '../src/types';
 
 vi.setConfig({ testTimeout: 240_000, hookTimeout: 60_000 });
@@ -152,6 +158,224 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(inFile('src/big.cpp', 'function')).toHaveLength(count);
     // The class's first specifier decides for all of its members, as it did.
     expect(['unmarked', 'hidden', 'open'].map((n) => named('src/big.cpp', n).visibility)).toEqual(['private', 'private', 'private']);
+  });
+
+  it('a C++ file of macro invocations, one a line: the method each defines, and the attribute macros among and after them', async () => {
+    // Each line's `)` starts a run of the macro lines after it, which C++'s pre-parse rewrite
+    // read to the end of the file from every line: two and a half minutes at this size, four
+    // and a half without the kernel. A macro inside one's arguments still starts a run of its own.
+    const head = '#define ACCESSOR(CLASS, FIELD, TYPE) \\\n  inline TYPE CLASS::FIELD() const { return FIELD##_; }\nint helper() { return 1; }\nnamespace a {\n';
+    const tail = '}\nvoid a::Klass0::tail() const LOCKS_EXCLUDED(mu_) { helper(); }\n';
+    const { text, count } = fill(3.9 * MB, (i) => (i % 5000 === 7 ? `ENTRY(void g${i}() GUARD_${i};)\n` : `ACCESSOR(Klass${i % 100}, field${i}, int)\n`), head, tail);
+    const guards = text.match(/GUARD_\d+/g)!.length;
+    expect(guards).toBeGreaterThan(20);
+    expect(await index({ 'src/big.cpp': text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.cpp', 'method').filter((n) => /^field\d+$/.test(n.name))).toHaveLength(count - guards);
+    expect(callersOf(named('src/big.cpp', 'helper'))).toEqual(['tail']);
+
+    const started = Date.now();
+    const rewritten = cppExtractor.preParse!(text, 'src/big.cpp');
+    expect(Date.now() - started).toBeLessThan(ALLOWED_MS);
+    expect(rewritten).toHaveLength(text.length);
+    expect(rewritten.match(/GUARD_\d+|LOCKS_EXCLUDED/g)).toBeNull();
+  });
+
+  it('C and C++ files of macros alone on their lines: each blanked, and the declaration among them kept', async () => {
+    // From each line, C++'s rewrite read every line after it, the run of macros that might
+    // open a declaration, and the lone-macro rewrite of both looked back over every macro it
+    // had blanked: ten seconds at a tenth of a megabyte in the kernel, minutes at a megabyte.
+    const unit = (i: number) => (i % 15000 === 7 ? `FOO_X${i} v${i};\n` : i % 3 === 0 ? `PLAIN_${i}\r\n` : `PLAIN_${i}\n`);
+    // Nothing declared after the last of them: a run that ends there opens no declaration.
+    const cpp = fill(3.9 * MB, unit, 'int helper() { return 1; }\nint run() { return helper(); }\n');
+    const c = fill(1.2 * MB, unit, 'int helper(void) { return 1; }\nint run(void) { return helper(); }\n');
+    const declared = (text: string) => text.match(/FOO_X\d+/g)!.length;
+    expect(declared(cpp.text)).toBeGreaterThan(20);
+    expect(await index({ 'src/big.cpp': cpp.text, 'src/big.c': c.text })).toBeLessThan(ALLOWED_MS);
+    // C++ reads each `FOO_X… v…;` as the variable it declares.
+    expect(inFile('src/big.cpp', 'variable').filter((n) => /^v\d+$/.test(n.name))).toHaveLength(declared(cpp.text));
+    for (const file of ['src/big.cpp', 'src/big.c']) expect(callersOf(named(file, 'helper')), file).toEqual(['run']);
+    for (const [extractor, file, text] of [[cppExtractor, 'src/big.cpp', cpp.text], [cExtractor, 'src/big.c', c.text]] as const) {
+      const started = Date.now();
+      const rewritten = extractor.preParse!(text, file);
+      expect(Date.now() - started, file).toBeLessThan(ALLOWED_MS);
+      expect(rewritten, file).toHaveLength(text.length);
+      expect(rewritten.match(/PLAIN_/g), file).toBeNull();
+      expect(rewritten.match(/FOO_X\d+/g)!.length, file).toBe(declared(text));
+    }
+  });
+
+  it('C functions with no written return type do bounded work looking for macro definitions', async () => {
+    await loadGrammarsForLanguages(['c']);
+    const count = 500;
+    const source = Array.from({ length: count }, (_, i) => `f${i}(void) { return 0; }\n`).join('');
+    const sibling = Object.getOwnPropertyDescriptor(SyntaxNode.prototype, 'previousNamedSibling')!;
+    let visits = 0;
+    Object.defineProperty(SyntaxNode.prototype, 'previousNamedSibling', {
+      ...sibling,
+      get(this: SyntaxNode) {
+        const previous = sibling.get!.call(this);
+        if (previous) visits++;
+        return previous;
+      },
+    });
+    try {
+      const result = new TreeSitterExtractor('src/implicit.c', source, 'c').extract();
+      expect(result.nodes.filter((node) => node.kind === 'function').map((node) => node.startLine))
+        .toEqual(Array.from({ length: count }, (_, i) => i + 1));
+      expect(visits).toBeLessThan(8 * count);
+    } finally {
+      Object.defineProperty(SyntaxNode.prototype, 'previousNamedSibling', sibling);
+    }
+  });
+
+  it('C and C++ recover single-argument macros through the nearest visible definition', async () => {
+    await loadGrammarsForLanguages(['c', 'cpp']);
+    const fixture = [
+      'Make(tooEarly) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(first) { return 0; }',
+      '#undef Other',
+      'Make(afterOtherUndef) { return 0; }',
+      '#undef Make',
+      'Make(afterUndef) { return 0; }',
+      '#define Make(name) int name(void)',
+      '#define Make(name) int name ## suffix(void)',
+      'Make(pasted) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(redefined) { return 0; }',
+      '#define Make replacement',
+      'Make(objectLike) { return 0; }',
+      '#define Make(name, unused) int name(void)',
+      'Make(twoParameters) { return 0; }',
+      '#define Make(name) int other(void)',
+      'Make(wrongParameter) { return 0; }',
+      '#define Make(name) typedef int name(void)',
+      'Make(typedefName) { return 0; }',
+      '#define Make(name) static \\',
+      '  int name(void)',
+      'Make(multiline) { return 0; }',
+      'Make(int typedArgument) { return 0; }',
+      '#if FIRST',
+      'Make(inFirstBranch) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterFirstBranchDefine) { return 0; }',
+      '#elif OTHER',
+      'Make(inElif) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterElifDefine) { return 0; }',
+      '#else',
+      'Make(inElse) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterElseDefine) { return 0; }',
+      '#endif',
+      'Make(afterBranch) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterBranchDefine) { return 0; }',
+      '',
+    ];
+    const recovered = new Set([
+      'first', 'afterOtherUndef', 'redefined', 'multiline', 'inFirstBranch',
+      'afterFirstBranchDefine', 'afterElifDefine', 'afterElseDefine', 'afterBranchDefine',
+    ]);
+    for (const language of ['c', 'cpp'] as const) {
+      const file = `src/macros.${language}`;
+      const expected = fixture.flatMap((line, i) => {
+        const name = /^Make\(([^)]+)\)/.exec(line)?.[1];
+        if (!name || (language === 'c' && name === 'int typedArgument')) return [];
+        return [[i + 1, recovered.has(name) ? name : language === 'c' ? `(${name})` : 'Make']];
+      });
+      for (const ending of ['\n', '\r\n']) {
+        const source = fixture.join(ending);
+        const wasm = new TreeSitterExtractor(file, source, language).extract();
+        const native = tryKernelExtract(file, source, language);
+        for (const result of native ? [wasm, native] : [wasm]) {
+          const names = result.nodes.filter((node) => node.kind === 'function')
+            .map((node) => [node.startLine, node.name]);
+          expect(names, file).toEqual(expected);
+        }
+      }
+    }
+  });
+
+  it('one ambiguous C function skips the bodies of preceding ordinary functions', async () => {
+    await loadGrammarsForLanguages(['c']);
+    const source = '#include "fixture.h"\n#define Make(name) int name(void)\n' +
+      Array.from({ length: 500 }, (_, i) => `int f${i}(void) { return 0; }\n`).join('') +
+      'Make(recovered) { return 0; }\n';
+    const tree = getParser('c')!.parse(source)!;
+    const descend = vi.spyOn(TreeCursor.prototype, 'gotoFirstChild');
+    try {
+      expect(cExtractor.resolveName!(tree.rootNode.lastNamedChild!, source)).toBe('recovered');
+      expect(descend.mock.calls.length).toBeLessThan(16);
+    } finally {
+      descend.mockRestore();
+      tree.delete();
+    }
+  });
+
+  it('a C file with 8,000 implicit definitions and a local naming macro stays within its indexing budget', async () => {
+    const count = 8_000;
+    const functions = Array.from({ length: count }, (_, i) => `f${i}`);
+    const implicit = functions.map((name) => `${name}(void) { return 0; }\n`).join('');
+    const typed = functions.map((name) => `int ${name}(void) { return 0; }\n`).join('');
+    // A replacement the file never calls should not be tested for naming a function.
+    const header = `#define Unused(name) int${' '.repeat(50_000)}?\n#define Make(name) int name(void)\n`;
+    const tail = 'Make(recovered) { return 0; }\n';
+    await loadGrammarsForLanguages(['c']);
+    const lookup = SyntaxNode.prototype.childForFieldName;
+    let unusedReplacementReads = 0;
+    const fields = vi.spyOn(SyntaxNode.prototype, 'childForFieldName').mockImplementation(function (this: SyntaxNode, field) {
+      if (field === 'value' && this.startPosition.row === 0 && this.type === 'preproc_function_def') {
+        unusedReplacementReads++;
+        return null;
+      }
+      return lookup.call(this, field);
+    });
+    try {
+      const probe = new TreeSitterExtractor('src/implicit.c', header + 'f0(void) { return 0; }\n' + tail, 'c').extract();
+      expect(probe.nodes.find((node) => node.name === 'recovered')?.kind).toBe('function');
+      expect(unusedReplacementReads).toBe(0);
+    } finally {
+      fields.mockRestore();
+    }
+    expect(await index({ 'src/implicit.c': header + implicit + tail, 'src/typed.c': typed })).toBeLessThan(10_000);
+    const typedNodes = inFile('src/typed.c', 'function').sort((a, b) => a.startLine - b.startLine);
+    expect(typedNodes.map((node) => [node.startLine, node.name])).toEqual(functions.map((name, i) => [i + 1, name]));
+    const indexed = inFile('src/implicit.c', 'function');
+    expect(indexed.map((node) => node.startLine).sort((a, b) => a - b))
+      .toEqual(Array.from({ length: count + 1 }, (_, i) => i + 3));
+    expect(named('src/implicit.c', 'recovered').startLine).toBe(count + 3);
+  });
+
+  it('C and C++ files with CRLF line endings, a comment at the end of the line above each macro and each #ifdef', async () => {
+    // The comment read as code, so C's return-type macro was blanked and left a function with no
+    // type, each looking for a macro of its name in everything above it: six seconds for 140 KB,
+    // and the square of that here. C++ lost what each #else holds.
+    const c = fill(1.2 * MB, (i) => `static int v${i}; // note ${i}\r\nAPI(int) thing${i}(void) { return v${i}; }\r\n`, '#define API(type) type\r\n');
+    const cpp = fill(1.2 * MB, (i) => `int v${i} = ${i}; // note ${i}\r\n#ifdef WIDE\r\nint wide${i}() { return 1; }\r\n#else\r\nint thing${i}() { return v${i}; }\r\n#endif\r\n`);
+    expect(await index({ 'src/big.c': c.text, 'src/big.cpp': cpp.text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.c', 'function')).toHaveLength(c.count);
+    expect(inFile('src/big.cpp', 'function').filter((n) => /^thing\d+$/.test(n.name))).toHaveLength(cpp.count);
+  });
+
+  it('a COBOL line of blanks before an END-EXEC that ends no include: read once, at 25, 100 and 400 KB', () => {
+    // The pattern for `EXEC SQL INCLUDE … END-EXEC` could split the blanks at the line's start in
+    // as many ways as there are blanks, and tried each to the end: five to ten seconds at 100 KB.
+    // Only the TypeScript reader is asked: the native kernel has a reader of its own.
+    const program = (line: string) => `       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n${line}\n`;
+    for (const size of [25_000, 100_000, 400_000]) {
+      const blanks = ' '.repeat(size);
+      for (const [name, line, written] of [
+        ['a statement', `${blanks}EXEC SQL COMMIT END-EXEC`, null],
+        ['a statement after a sequence number', `000100${blanks}EXEC SQL COMMIT END-EXEC`, null],
+        ['an include', `${blanks}EXEC SQL INCLUDE A END-EXEC`, `${blanks}EXEC SQL INCLUDE A END-EXEC.`],
+      ] as const) {
+        const started = Date.now();
+        const rewritten = cobolExtractor.preParse!(program(line), 'src/a.cbl');
+        expect(Date.now() - started, `${name}, ${size} blanks`).toBeLessThan(2_000);
+        expect(rewritten === program(written ?? line), `${name}, ${size} blanks: the text`).toBe(true);
+      }
+    }
   });
 
   it('a TypeScript function of many calls: a name is the local\'s once the function has declared it, the module\'s before', async () => {

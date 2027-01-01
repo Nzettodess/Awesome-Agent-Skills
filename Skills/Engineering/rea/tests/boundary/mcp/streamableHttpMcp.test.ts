@@ -8,10 +8,7 @@ import { once } from "node:events";
 
 import { advertisedMcpToolSchemas } from "../../fixtures/advertisedMcpTool.js";
 import { expectForeignHostRefused } from "../../support/http/rawRequest.js";
-import {
-  startMcpHttpProcess,
-  startListeningProcess,
-} from "../../support/mcp/streamableHttpProcess.js";
+import { startListeningProcess } from "../../support/mcp/streamableHttpProcess.js";
 import { processTest } from "../../support/process/processFixture.js";
 import { assertAdvertisedMcpContracts } from "./mcpContractHarness.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
@@ -38,7 +35,6 @@ const openSession = async (
   return { transport, client, toolDefinition };
 };
 
-/** The shared target answers with its identity only while its providers are still open. */
 const expectIdentity = async ({
   client,
   toolDefinition,
@@ -62,7 +58,6 @@ describe("rea mcp --http", () => {
       const started = await startListeningProcess(
         processes,
         ["mcp", "--http", "--port", "0"],
-        // Sessions validate advertised output schemas, which default to off.
         {
           REA_MCP_TOOL_CATALOG_PROFILE: "hot-cold",
         },
@@ -119,7 +114,7 @@ describe("rea mcp --http", () => {
   );
 
   processTest(
-    "serves initialize, tools/list, a tool call and DELETE, then keeps serving later clients",
+    "serves later clients after a session ends and a foreign Host is refused",
     async ({ processes }) => {
       const started = await startListeningProcess(
         processes,
@@ -137,10 +132,10 @@ describe("rea mcp --http", () => {
       await first.transport.terminateSession();
       expect(first.transport.sessionId).toBeUndefined();
       await first.client.close();
-      // DELETE ended the session, not the server: the next client's tools still work.
+      const refused = await expectForeignHostRefused(started.url);
+      expect(refused.body).not.toContain("127.0.0.1");
       const second = await openSession(started.url, "next-session");
       await expectIdentity(second);
-      // A client that leaves without DELETE does not block the listener: the next initialize replaces it.
       const third = await openSession(started.url, "replacing-session");
       expect(third.transport.sessionId).not.toBe(second.transport.sessionId);
       await expectIdentity(third);
@@ -153,15 +148,6 @@ describe("rea mcp --http", () => {
       expect(started.stderr()).toContain(
         "MCP HTTP session replaced by a new client",
       );
-    },
-  );
-
-  processTest(
-    "refuses a non-loopback Host header on the loopback bind",
-    async ({ processes }) => {
-      const { url } = await startMcpHttpProcess(processes);
-      const refused = await expectForeignHostRefused(url);
-      expect(refused.body).not.toContain("127.0.0.1");
     },
   );
 });

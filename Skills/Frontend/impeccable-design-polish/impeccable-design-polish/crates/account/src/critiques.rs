@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const CRITIQUE_SYNC_DEFAULT_ON: bool = true;
 
-fn enabled(io: &Io) -> bool {
+pub(crate) fn enabled(io: &Io) -> bool {
     let Some(home) = impeccable_home(&io.env) else {
         return false;
     };
@@ -31,15 +31,6 @@ fn enabled(io: &Io) -> bool {
 pub enum Report {
     Critique,
     Audit,
-}
-
-impl Report {
-    fn noun(self) -> &'static str {
-        match self {
-            Report::Critique => "critique",
-            Report::Audit => "audit",
-        }
-    }
 }
 
 /// Uses only saved metadata. Missing heuristic detail stays null, never inferred from prose.
@@ -77,7 +68,7 @@ fn heuristic_rows(scored: Option<&Value>, na: &[u64], total: u64) -> Value {
     }
 }
 
-fn payload(snapshot: &SavedReport, report: Report) -> Option<Value> {
+fn payload(snapshot: &SavedReport, report: Report, id: Option<String>) -> Option<Value> {
     let mut metadata = snapshot.meta.clone();
     impeccable_context::critique_storage::clean_report_metadata(&mut metadata);
     let m = &metadata;
@@ -120,20 +111,11 @@ fn payload(snapshot: &SavedReport, report: Report) -> Option<Value> {
     {
         return None;
     }
-    let mut random = [0u8; 16];
-    use ring::rand::{SecureRandom, SystemRandom};
-    SystemRandom::new().fill(&mut random).ok()?;
-    random[6] = (random[6] & 15) | 64;
-    random[8] = (random[8] & 63) | 128;
-    let h: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let id = format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    );
+    // The id a begun run's page is waiting for, else a fresh one.
+    let id = match id {
+        Some(id) => id,
+        None => crate::critique_run::new_id()?,
+    };
     let stamp = m.get("timestamp")?.as_str()?;
     if stamp.len() != 20 || !stamp.is_ascii() {
         return None;
@@ -166,7 +148,10 @@ pub fn after_save(io: &mut Io, snapshot: &SavedReport, report: Report, quiet: bo
     }
 }
 
-pub(crate) const RELOGIN: &str = "sign in again with npx impeccable login";
+/// The closing words of a line about a sign-in that can't save.
+pub(crate) fn relogin(env: &std::collections::HashMap<String, String>) -> String {
+    format!("sign in again with {}", crate::next_step::login_command(env))
+}
 
 fn not_saved(reason: impl std::fmt::Display) -> Option<String> {
     Some(format!("Not saved to Impeccable: {reason}\n"))
@@ -178,12 +163,6 @@ fn project_root(snapshot: &SavedReport) -> Option<&std::path::Path> {
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
-}
-
-/// Signed out: at most once a day per project, so a run of critiques costs the
-/// customer's agent one line, not one per report.
-fn signed_out_nudge(account: &Account, root: Option<&std::path::Path>, report: Report) -> Option<String> {
-    daily_nudge(account, root, "sign-in", format!("With Impeccable Pro, keep this {}'s history: npx impeccable login\n", report.noun()))
 }
 
 fn daily_nudge(account: &Account, root: Option<&std::path::Path>, kind: &str, line: String) -> Option<String> {
@@ -227,17 +206,20 @@ pub fn opt_out_nudge(io: &Io, root: &std::path::Path) -> Option<String> {
 }
 
 /// Why an upload stopped before an answer. Each caller words its own line.
+#[derive(Debug)]
 pub(crate) enum Stop {
     /// Sync off, CI, or a sign-in the service would not widen: say nothing.
     Silent,
     OptOut,
-    SignedOut(Account),
+    SignedOut,
     NoAccount(String),
     Slow,
     Unreadable,
     Expired,
     Switched,
     Busy,
+    /// Codex's sandbox kept the sign-in from being read or renewed.
+    Codex,
     /// This sign-in lacks `critiques:write` and signing in again would grant it.
     NoScope,
 }
@@ -262,14 +244,126 @@ pub(crate) fn ready(io: &Io, root: Option<&std::path::Path>) -> Result<(Account,
     }
     match crate::store::Store::new(&account).state().filter(|s| s.signed_in) {
         Some(state) => Ok((account, state)),
-        None => Err(Stop::SignedOut(account)),
+        None => Err(Stop::SignedOut),
     }
 }
 
-/// Posts `body` to `path` on the account service within two seconds of
+/// The sign-in as it stands after a Settings sync. The sync may renew a subjectless sign-in to
+/// learn its subject, so a snapshot taken before it would no longer match the session and the
+/// save would stop as switched. Anything else that moved still stops it.
+pub(crate) fn after_sync(
+    (account, before): (Account, crate::store::State),
+) -> Result<(Account, crate::store::State), Stop> {
+    match crate::store::Store::new(&account).state().filter(|s| s.signed_in) {
+        Some(now) if same_sign_in_after_sync(&before, &now) => Ok((account, now)),
+        _ => Err(Stop::Switched),
+    }
+}
+
+/// One sign-in, renewed at most: same login, issuer and sign-out lineage, a generation that never
+/// went back, and a subject that stayed put or was first learned.
+fn same_sign_in_after_sync(before: &crate::store::State, now: &crate::store::State) -> bool {
+    now.signed_in
+        && now.login == before.login
+        && now.issuer == before.issuer
+        && now.signed_out_at == before.signed_out_at
+        && now.generation >= before.generation
+        && (now.subject == before.subject || before.subject.is_none())
+}
+
+/// OAuth metadata boolean controlling whether CLI critique and critique-frame uploads are enabled.
+/// Missing, false, offline, or unreadable metadata all fail closed (local-only, silent).
+pub(crate) const CRITIQUE_UPLOADS_FIELD: &str = "impeccable_critique_uploads";
+const UPLOADS_OFFERED_FILE: &str = "critique-uploads-offered";
+/// Cache valid metadata answers for 5 minutes so flipping the flag takes effect promptly without a release.
+const UPLOADS_OFFERED_TTL: u64 = 300;
+/// Cache failed/timed-out reads for 1 minute so offline saves stay fast while recovering quickly.
+const UPLOADS_OFFERED_FAILED_TTL: u64 = 60;
+const UPLOADS_OFFERED_DEADLINE: Duration = Duration::from_secs(2);
+
+pub(crate) fn keep_uploads_offered(account: &Account, offered: bool, ok: bool) {
+    let dir = account.dir();
+    if crate::store::private_dir(&dir).is_ok() {
+        let ttl = if ok { UPLOADS_OFFERED_TTL } else { UPLOADS_OFFERED_FAILED_TTL };
+        let until = crate::session::now().saturating_add(ttl);
+        let line = format!("{} {until}\n", u8::from(offered));
+        let _ = crate::store::write_private(&dir.join(UPLOADS_OFFERED_FILE), line.as_bytes());
+    }
+}
+
+fn cached_uploads_offered(account: &Account) -> Option<bool> {
+    let bytes = crate::store::read_private(&account.dir().join(UPLOADS_OFFERED_FILE)).ok()??;
+    let s = std::str::from_utf8(&bytes).ok()?;
+    let (flag, until) = s.trim().split_once(' ')?;
+    let until = until.parse::<u64>().ok()?;
+    let now = crate::session::now();
+    // Guard against far-future corrupt timestamps as well as expired entries.
+    if now >= until || until.saturating_sub(now) > UPLOADS_OFFERED_TTL.saturating_add(60) {
+        return None;
+    }
+    match flag {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the account service currently enables CLI critique (and critique-frame) uploads via
+/// `impeccable_critique_uploads: true` in `/.well-known/oauth-authorization-server`.
+/// Cached per issuer for 5 minutes; missing, false, wrong issuer, offline, or error fails closed.
+pub fn uploads_offered_for(account: &Account) -> bool {
+    if let Some(offered) = cached_uploads_offered(account) {
+        return offered;
+    }
+    let worker_account = account.clone();
+    let url = format!("{}/.well-known/oauth-authorization-server", account.issuer);
+    let fetched = crate::session::read_within(UPLOADS_OFFERED_DEADLINE, move || {
+        Client::with_deadline(&worker_account, UPLOADS_OFFERED_DEADLINE)
+            .get_json(&url, None)
+            .ok()
+    })
+    .flatten();
+    let (offered, ok) = match fetched {
+        Some(doc) => {
+            let valid = doc.get("issuer").and_then(Value::as_str) == Some(account.issuer.as_str())
+                && doc.get(CRITIQUE_UPLOADS_FIELD) == Some(&Value::Bool(true));
+            (valid, true)
+        }
+        None => (false, false),
+    };
+    keep_uploads_offered(account, offered, ok);
+    offered
+}
+
+/// Total time budget for uploading one saved critique report (including up to one retry on a
+/// transient timeout or 5xx answer).
+const UPLOAD_BUDGET: Duration = Duration::from_secs(10);
+/// Maximum wait for one HTTP upload attempt so a first timeout still leaves budget for the retry.
+const UPLOAD_ATTEMPT_CAP: Duration = Duration::from_secs(5);
+/// Wait for `critiques off` / `critiques forget` (and upload consent opt-outs) to acquire the
+/// admission lock: strictly longer than `UPLOAD_ATTEMPT_CAP` so an in-flight stalled attempt
+/// finishes and drops the lock before any retry can start.
+pub(crate) const ADMISSION_OFF_WAIT: Duration = Duration::from_secs(6);
+/// Short pause before retrying a transient upload failure.
+const UPLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+fn is_transient_upload_error(err: &crate::http::ApiError) -> bool {
+    matches!(
+        err,
+        crate::http::ApiError::Network(_)
+            | crate::http::ApiError::Status {
+                status: 500..=599,
+                ..
+            }
+    )
+}
+
+/// Posts `body` to `path` on the account service within `UPLOAD_BUDGET` of
 /// `started`, the way every critique-scoped upload does: a readable session
 /// with `critiques:write`, renewed if it expired, the same sign-in it started
-/// with, and the upload lock. `quiet` keeps the shared scope notice owed.
+/// with, and the upload lock. Retries once on a transient timeout or 5xx
+/// answer, re-checking consent under the lock before the retry. `quiet` keeps
+/// the shared scope notice owed.
 pub(crate) fn send(
     io: &mut Io,
     started: Instant,
@@ -279,16 +373,22 @@ pub(crate) fn send(
     body: Value,
     quiet: bool,
 ) -> Result<(Result<Value, crate::http::ApiError>, u64), Stop> {
-    // Two seconds, which also holds the repo's git questions; a test that lifts
-    // their deadline on a loaded runner lifts this with it, as design.rs does (REN-2190).
-    let budget = crate::health::test_git_deadline().map_or(Duration::from_secs(2), |git| git.max(Duration::from_secs(2)));
+    // Ten seconds across up to two attempts; a test that lifts git's deadline on a
+    // loaded runner lifts this with it, as design.rs does (REN-2190).
+    let budget = crate::repo::test_git_deadline()
+        .map_or(UPLOAD_BUDGET, |git| git.max(UPLOAD_BUDGET));
+    // Keep local session lock reads and token renewals tightly bounded so a busy
+    // lifecycle lock or hung token endpoint still returns promptly.
+    let local_budget = crate::repo::test_git_deadline()
+        .map_or(Duration::from_secs(2), |git| git.max(Duration::from_secs(2)));
     let left = || {
         budget
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())
     };
-    let wait = left().ok_or(Stop::Slow)?;
-    let session = Session::load_for_upload(&account, wait).ok_or(Stop::Unreadable)?;
+    let wait = left().ok_or(Stop::Slow)?.min(local_budget);
+    let or_codex = |stop, env| if crate::codex::blocks(env) { Stop::Codex } else { stop };
+    let session = Session::load_for_upload(&account, wait).ok_or_else(|| or_codex(Stop::Unreadable, &io.env))?;
     let has_scope =
         |s: &crate::store::State| s.scopes.iter().any(|s| s == crate::oauth::CRITIQUES_SCOPE);
     // A service that does not take critiques at all has nothing to sign in for.
@@ -304,7 +404,7 @@ pub(crate) fn send(
             || (crate::stale_grant::offers(
                 &account,
                 crate::oauth::CRITIQUES_SCOPE,
-                left().unwrap_or_default(),
+                left().unwrap_or_default().min(local_budget),
             ) && {
                 let _ = crate::store::write_private(&offered_mark, b"offered");
                 true
@@ -320,11 +420,20 @@ pub(crate) fn send(
         return Err(missing_scope(io));
     }
     let session = if session.existing_access_token().is_none() {
-        match crate::session::renew_for_upload(io, &account, started, budget, "critiques-refresh") {
+        let renew_start = Instant::now();
+        match crate::session::renew_for_upload(
+            io,
+            &account,
+            renew_start,
+            local_budget,
+            "critiques-refresh",
+        ) {
             Some(fresh) => fresh,
             // Out of time, the refresh carries on and may still succeed.
-            None if left().is_none() => return Err(Stop::Slow),
-            None => return Err(Stop::Expired),
+            None if renew_start.elapsed() >= local_budget || left().is_none() => {
+                return Err(or_codex(Stop::Slow, &io.env));
+            }
+            None => return Err(or_codex(Stop::Expired, &io.env)),
         }
     } else {
         session
@@ -332,72 +441,192 @@ pub(crate) fn send(
     if !session.matches_upload(&state) {
         return Err(Stop::Switched);
     }
-    let token = session.existing_access_token().ok_or(Stop::Expired)?;
-    let Ok(_admission) = crate::store::Store::critique_lock_for(&account.home, Duration::ZERO)
-    else {
-        return Err(Stop::Busy);
+    let token = session.existing_access_token().ok_or_else(|| or_codex(Stop::Expired, &io.env))?;
+    let url = format!("{}{path}", account.issuer);
+    for attempt in 0..2 {
+        // Re-check the server-controlled critique-uploads gate before every attempt (including
+        // retries) before taking the admission lock so a flag flip off stops any retry cleanly
+        // without holding `critiques.lock` across a metadata fetch.
+        if kind == crate::uploads::Kind::Critiques && !uploads_offered_for(account) {
+            return Err(Stop::Silent);
+        }
+        let Ok(_admission) =
+            crate::store::Store::critique_lock_for(&account.home, Duration::ZERO)
+        else {
+            return Err(if crate::codex::home_denied(&io.env, "critiques.lock") { Stop::Codex } else { Stop::Busy });
+        };
+        // Under the lock turning critiques off waits for, so a save never starts after it returns.
+        if !enabled(io)
+            || !crate::uploads::allowed_for_state(io, kind, None, &session.state)
+            || (kind == crate::uploads::Kind::Critiques
+                && cached_uploads_offered(account) == Some(false))
+        {
+            return Err(Stop::Silent);
+        }
+        if !has_scope(&session.state) {
+            return Err(missing_scope(io));
+        }
+        let wait = left().ok_or(Stop::Slow)?.min(UPLOAD_ATTEMPT_CAP);
+        let answer = Client::with_deadline(&account, wait).post_json(&url, token, body.clone());
+        drop(_admission);
+        if attempt == 0 {
+            if let Err(ref err) = answer {
+                if is_transient_upload_error(err) {
+                    if let Some(rem) = left() {
+                        let pause = UPLOAD_RETRY_BACKOFF.min(rem);
+                        if !pause.is_zero() {
+                            std::thread::sleep(pause);
+                        }
+                        if left().is_some() {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok((answer, session.state.login));
+    }
+    Err(Stop::Slow)
+}
+
+fn frame_marks_path(account: &Account, critique_id: &str) -> std::path::PathBuf {
+    account.dir().join(format!("frame-marks-{critique_id}.json"))
+}
+
+/// The marks a saved critique left for its screenshot worker, read once: the file is removed
+/// whether or not the worker goes on to capture. `None` when there are none.
+pub fn take_frame_marks(account: &Account, critique_id: &str) -> Option<String> {
+    // The worker's own id rule: 36 hex digits and dashes, so the name can't leave the folder.
+    if critique_id.len() != 36 || !critique_id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        return None;
+    }
+    let path = frame_marks_path(account, critique_id);
+    let bytes = crate::store::read_private(&path).ok().flatten();
+    let _ = std::fs::remove_file(&path);
+    String::from_utf8(bytes?).ok()
+}
+
+/// The saved report's `marks` for the screenshot worker, as JSON: only ids of this kind of
+/// report (`F` for a critique, which must also appear in its text; `A` for an audit, keyed by
+/// order), with selectors the storage step already checked. `{}` when there are none.
+fn marks_arg(snapshot: &SavedReport, report: Report) -> String {
+    let parsed = snapshot
+        .meta
+        .get("marks")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let letter = match report {
+        Report::Critique => 'F',
+        Report::Audit => 'A',
     };
-    // Under the lock `uploads off critiques` waits for, so a save never starts after it returns.
-    if !enabled(io) || !crate::uploads::allowed(io, kind, None) {
-        return Err(Stop::Silent);
-    }
-    if !has_scope(&session.state) {
-        return Err(missing_scope(io));
-    }
-    let wait = left().ok_or(Stop::Slow)?;
-    let answer = Client::with_deadline(&account, wait).post_json(
-        &format!("{}{path}", account.issuer),
-        token,
-        body,
-    );
-    Ok((answer, session.state.login))
+    let named = |id: &str| {
+        report == Report::Audit
+            || snapshot.body.match_indices(id).any(|(at, _)| {
+                let before = snapshot.body[..at].chars().next_back();
+                let after = snapshot.body[at + id.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric())
+                    && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+    };
+    let marks: serde_json::Map<String, Value> = impeccable_context::critique_storage::clean_marks(&parsed)
+        .into_iter()
+        .filter(|(id, _)| id.starts_with(letter) && named(id))
+        .collect();
+    Value::Object(marks).to_string()
 }
 
 fn upload(io: &mut Io, snapshot: &SavedReport, report: Report, quiet: bool) -> Option<String> {
-    let started = Instant::now();
-    let (env, cwd) = (io.env.clone(), io.cwd.clone());
     let root = project_root(snapshot);
     const SLOW: &str = "Impeccable took too long to answer; the report is saved locally. Run it again to save it.";
+    let relogin = relogin(&io.env);
     let stopped = |stop: Stop| match stop {
         Stop::Silent => None,
         Stop::OptOut => None,
-        Stop::SignedOut(account) => {
-            if quiet || !crate::sign_in_offer::offered_for(&env, &cwd) {
-                None
-            } else {
-                signed_out_nudge(&account, root, report)
-            }
-        }
+        // Signed out, a saved report is whole as it is: nothing about Pro or an account (REN-3177).
+        Stop::SignedOut => None,
         Stop::NoAccount(e) => not_saved(e),
         Stop::Slow => not_saved(SLOW),
-        Stop::Unreadable => not_saved(format!("your sign-in couldn't be read; {RELOGIN}")),
-        Stop::Expired => not_saved(format!("your sign-in expired; {RELOGIN}")),
+        Stop::Unreadable => not_saved(format!("your sign-in couldn't be read; {relogin}")),
+        Stop::Expired => not_saved(format!("your sign-in expired; {relogin}")),
         Stop::Switched => not_saved("you signed in or out while it was saving; save the critique again"),
+        Stop::Codex => not_saved(crate::codex::BLOCKED_LINE),
         Stop::Busy => not_saved("another critique was uploading; save this one again to upload it"),
         Stop::NoScope => {
-            Some(format!("Not saved to Impeccable: this sign-in can't save critiques; {RELOGIN}\n"))
+            Some(format!("Not saved to Impeccable: this sign-in can't save critiques; {relogin}\n"))
         }
     };
     let signed_in = match ready(io, root) {
         Ok(signed_in) => signed_in,
-        Err(Stop::OptOut) if !quiet => return opt_out_nudge(io, root.unwrap_or(&io.cwd)),
+        Err(Stop::OptOut) if !quiet => {
+            // Only mention enabling saving when uploads are already known to be offered for this
+            // issuer; opted-out runs never hit the network.
+            let offered = Account::from_env(&io.env)
+                .ok()
+                .and_then(|a| cached_uploads_offered(&a))
+                == Some(true);
+            return if offered {
+                opt_out_nudge(io, root.unwrap_or(&io.cwd))
+            } else {
+                None
+            };
+        }
         Err(stop) => return stopped(stop),
     };
-    // Its own switch, off until the person turns it on (REN-2530).
-    if !crate::uploads::allowed(io, crate::uploads::Kind::Critiques, root) {
-        crate::uploads::skipped(io, crate::uploads::Kind::Critiques, quiet);
+    // Server-controlled kill switch: when `impeccable_critique_uploads` is off, missing, or
+    // unreachable, keep the critique local silently with zero upload/sync requests and no prompts.
+    if !uploads_offered_for(&signed_in.0) {
         return None;
     }
-    let Some(mut body) = payload(snapshot, report) else {
+    // Sync Settings non-interactively; never prompt on stdin (coding agents run in a PTY
+    // where reading stdin hangs indefinitely). When uploads are off, keep the local report
+    // and report one plain honest line on stdout.
+    crate::uploads::sync_from_server_for_upload(
+        io,
+        &signed_in.0,
+        root,
+        Duration::from_secs(2),
+    );
+    let signed_in = match after_sync(signed_in) {
+        Ok(signed_in) => signed_in,
+        Err(stop) => return stopped(stop),
+    };
+    if crate::uploads::needs_fresh_sign_in(&signed_in.0) {
+        return not_saved(crate::uploads::sign_in_again(&io.env));
+    }
+    if crate::uploads::subjectless(&signed_in.0) {
+        if crate::codex::blocks(&io.env) {
+            return not_saved(crate::codex::BLOCKED_LINE);
+        }
+        // The renewal that learns the subject timed out (it carries on) or failed (no marker is
+        // set, so the next save tries again). Either way, saving again is the step.
+        return not_saved("your sign-in couldn't be renewed in time; save the critique again to retry");
+    }
+    if !crate::uploads::allowed(io, crate::uploads::Kind::Critiques, root) {
+        let on_cmd = crate::next_step::command(&io.env, "critiques on");
+        let where_to = crate::uploads::settings_destination(&signed_in.0);
+        return not_saved(format!(
+            "critique uploads are off; the report is saved locally. Run {on_cmd} or turn on critique uploads in {where_to} to sync reports to your account."
+        ));
+    }
+    // Start the upload budget after Settings sync finishes.
+    let started = Instant::now();
+    // A run begun for this report (its page already open) uploads under the id it minted.
+    let begun_key = root.map(|r| r.to_string_lossy().into_owned()).zip(
+        snapshot.meta.get("slug").and_then(Value::as_str).map(str::to_owned),
+    );
+    let begun = begun_key.as_ref().and_then(|(root, slug)| {
+        crate::critique_run::begun(&signed_in.0, signed_in.1.login, report, root, slug)
+    });
+    let Some(mut body) = payload(snapshot, report, begun) else {
         return not_saved("the report's scores were missing or invalid (IMPECCABLE_CRITIQUE_META); save it again with the metadata critique.md shows");
     };
-    let mut top = None;
     let mut was = None;
     if let Some(root) = root {
-        if let Some(repo) = crate::health::critique_repo_at(&root.to_string_lossy(), &io.env) {
+        if let Some(repo) = crate::repo::critique_repo_at(&root.to_string_lossy(), &io.env) {
             body["repoKey"] = repo.key.into();
-            crate::health::name_body(&mut body, repo.label.as_deref());
-            crate::health::Was::put(repo.was.as_ref(), &mut body);
+            crate::repo::name_body(&mut body, repo.label.as_deref());
+            crate::repo::Was::put(repo.was.as_ref(), &mut body);
             was = repo.was;
             // Where it ran, so a critique of a pull request's checkout files under it (REN-2377).
             if let Some(sha) = repo.head_sha {
@@ -409,7 +638,6 @@ fn upload(io: &mut Io, snapshot: &SavedReport, report: Report, quiet: bool) -> O
             if let Some(n) = pull_number(&snapshot.meta) {
                 body["pr"] = n.into();
             }
-            top = Some(repo.top);
         }
     }
     if serde_json::to_vec(&body).map_or(true, |bytes| bytes.len() > 80 * 1024) {
@@ -422,50 +650,64 @@ fn upload(io: &mut Io, snapshot: &SavedReport, report: Report, quiet: bool) -> O
         Err(stop) => return stopped(stop),
     };
     if answer.is_ok() {
-        crate::health::Was::settled(was.as_ref());
+        crate::repo::Was::settled(was.as_ref());
     }
     use crate::http::ApiError;
     match answer {
         Ok(v) if matches!(v["outcome"].as_str(), Some("recorded" | "repeat")) => {
-            if let Some(top) = &top {
-                crate::health::refresh_after_report(io, top);
+            if let Some((root, slug)) = &begun_key {
+                crate::critique_run::finish(&signed_in.0, login, report, root, slug, &critique_id);
             }
-            // Screenshots have their own switch; the job checks it again before it opens a browser.
-            let screenshots = crate::uploads::allowed(io, crate::uploads::Kind::Screenshots, root);
-            if let Some(url) = snapshot.meta.get("url").and_then(Value::as_str).filter(|_| screenshots).filter(|u| {
+            // Screenshots have their own switch; never prompt on stdin during critique-storage
+            // write. Settings were just synced above, and the detached job re-checks the switch
+            // before opening a browser.
+            let valid_url = snapshot.meta.get("url").and_then(Value::as_str).filter(|u| {
                 url::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-            }) {
-                impeccable_common::proc::spawn_refresh_args(
-                    io, project_root(snapshot).unwrap_or(&io.cwd), "critique-frames",
-                    &[&critique_id, &login.to_string(), url, &label],
-                );
+            });
+            if let Some(url) = valid_url {
+                if crate::uploads::allowed(io, crate::uploads::Kind::Screenshots, root) {
+                    // The marks' selectors go to the worker in a private file, never on its
+                    // command line, where other people on this machine could read them.
+                    let marks = marks_arg(snapshot, report);
+                    if marks != "{}" {
+                        let _ = crate::store::write_private(&frame_marks_path(&signed_in.0, &critique_id), marks.as_bytes());
+                    }
+                    impeccable_common::proc::spawn_refresh_args(
+                        io, project_root(snapshot).unwrap_or(&io.cwd), "critique-frames",
+                        &[&critique_id, &login.to_string(), url, &label],
+                    );
+                }
             }
-            // The first save on a sign-in also says it happens every time and how to stop.
-            let first = !quiet
-                && crate::upload_notice::first(&signed_in.0, login, if report == Report::Audit {
-                    crate::upload_notice::Kind::Audit
-                } else {
-                    crate::upload_notice::Kind::Critique
-                });
             let at = crate::receipt::landed(&v, crate::receipt::page(&signed_in.0, "critiques", None));
-            let mut line = match &at {
+            let line = match &at {
                 Some(url) => format!("Saved to Impeccable: {url}"),
                 None => "Saved to Impeccable.".to_string(),
             };
-            if first {
-                line.push_str(&format!("\nEvery {} you save uploads; to stop: impeccable critiques off", report.noun()));
-            }
             if quiet { crate::receipt::saved(io, at, quiet); }
             Some(line + "\n")
         }
         Ok(_) => not_saved("the account service gave an answer this version doesn't read; update with npx impeccable update"),
-        Err(ApiError::Status { status: 401, .. }) => not_saved(format!("your sign-in expired; {RELOGIN}")),
+        Err(ApiError::Status { status: 401, .. }) => not_saved(format!("your sign-in expired; {relogin}")),
         Err(error) if error.not_entitled() => None,
-        Err(ApiError::Status { status: 403, .. }) => not_saved(format!("this sign-in can't save critiques; {RELOGIN}")),
+        Err(ApiError::Status { status: 403, .. }) => not_saved(format!("this sign-in can't save critiques; {relogin}")),
         Err(ApiError::Status { status: 409, .. }) => not_saved("it was made before you deleted your critique history"),
         Err(ApiError::Status { status: 429, .. }) => not_saved("you've reached the upload limit (10 a minute, 200 a day); run it again later to save it"),
-        Err(ApiError::Status { status: 400 | 413, .. }) => not_saved("the account service refused the report; update with npx impeccable update"),
+        Err(ApiError::Status { status: 413, .. }) => {
+            not_saved("the report is too large for Impeccable to accept; it is saved locally.")
+        }
+        Err(ApiError::Status { status: 400, code, field, .. }) => {
+            let detail = match (code.as_deref(), field.as_deref()) {
+                (Some(c), Some(f)) => format!("{c}: {f}"),
+                (None, Some(f)) => format!("field: {f}"),
+                (Some(c), None) => c.to_string(),
+                (None, None) => "HTTP 400".to_string(),
+            };
+            not_saved(format!(
+                "the account service rejected the report ({detail}); the report is saved locally."
+            ))
+        }
         Err(ApiError::Status { .. }) => not_saved("Impeccable had a problem; the report is saved locally. Run it again to save it.".to_string()),
+        Err(ApiError::Network(_)) if crate::codex::network_off(&io.env) => not_saved(crate::codex::BLOCKED_LINE),
         Err(ApiError::Network(_)) => not_saved("Impeccable couldn't be reached; the report is saved locally. Run it again to save it.".to_string()),
     }
 }
@@ -477,9 +719,12 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     }
     if choice == "status" {
+        let stale = format!("Critique sync: on, but this sign-in can't save yet. Run {}.\n", crate::next_step::login_command(&io.env));
         io.out(if enabled(io) {
-            if crate::stale_grant::status(io, crate::oauth::CRITIQUES_SCOPE) {
-                "Critique sync: on, but this sign-in can't save yet. Run npx impeccable login.\n"
+            if !crate::uploads::signed_in(io) {
+                "Critique sync: on; nothing is sent while you're signed out.\n"
+            } else if crate::stale_grant::status(io, crate::oauth::CRITIQUES_SCOPE) {
+                &stale
             } else {
                 "Critique sync: on.\n"
             }
@@ -492,7 +737,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
     let admission = impeccable_home(&io.env).and_then(|home| {
-        crate::store::Store::critique_lock_for(&home, Duration::from_secs(3)).ok()
+        crate::store::Store::critique_lock_for(&home, ADMISSION_OFF_WAIT).ok()
     });
     let Some(_admission) = admission else {
         io.err("Critique sync: couldn't save the setting.\n");
@@ -511,12 +756,28 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         io.err("Critique sync: couldn't save the setting.\n");
         return 1;
     }
+    // Release the critique admission lock before updating uploads.json: turning a kind off
+    // acquires the critique lock before the uploads lock, so holding it here would self-deadlock.
+    drop(_admission);
+    if let Err(e) = crate::uploads::set_explicit_for_signed_in(
+        io,
+        crate::uploads::Kind::Critiques,
+        choice == "on",
+    ) {
+        if choice == "on" {
+            io.err(&format!("Critique sync: couldn't save upload consent ({e}).\n"));
+            return 1;
+        }
+    }
     if choice != "forget" {
-        io.out(if choice == "on" {
-            "Critique sync: on. Each critique report you save uploads to your Impeccable account. To stop: impeccable critiques off\n"
+        if choice == "on" {
+            let off_cmd = crate::next_step::command(&io.env, "critiques off");
+            io.out(&format!(
+                "Critique sync: on. Each critique report you save uploads to your Impeccable account. To stop: {off_cmd}\n"
+            ));
         } else {
-            "Critique sync: off.\n"
-        });
+            io.out("Critique sync: off.\n");
+        }
         if choice == "on" {
             if let Some(line) = crate::uploads::still_off(io, crate::uploads::Kind::Critiques) { io.out(&line); }
         }
@@ -534,8 +795,15 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             io.out("Critique history deleted; sync is off.\n");
             0
         }
+        Err(ref e) if crate::codex::blocked(&io.env, e) => {
+            io.err(&format!("Critique sync is off, but deleting your history couldn't be confirmed. {}\n", crate::codex::BLOCKED_LINE));
+            1
+        }
         _ => {
-            io.err("Critique sync is off, but deleting your history couldn't be confirmed. Run impeccable critiques forget again.\n");
+            let forget_cmd = crate::next_step::command(&io.env, "critiques forget");
+            io.err(&format!(
+                "Critique sync is off, but deleting your history couldn't be confirmed. Run {forget_cmd} again.\n"
+            ));
             1
         }
     }
@@ -544,6 +812,49 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
 /// Hidden renewal-only verb; shared with DESIGN.md uploads.
 pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
     crate::session::run_upload_refresh(args, io)
+}
+
+#[cfg(test)]
+mod after_sync_tests {
+    use super::*;
+    use crate::store::{Backend, State};
+
+    fn state(subject: Option<&str>) -> State {
+        State {
+            schema: 1,
+            taste: false,
+            scopes: vec![],
+            issuer: "http://127.0.0.1:1".into(),
+            generation: 3,
+            signed_in: true,
+            backend: Backend::File,
+            token_endpoint: "http://127.0.0.1:1/oauth/token".into(),
+            revocation_endpoint: None,
+            login: 2,
+            subject: subject.map(Into::into),
+            signed_out_at: 1,
+            file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
+        }
+    }
+
+    #[test]
+    fn only_a_renewal_or_a_first_learned_subject_passes() {
+        let before = state(None);
+        let renewed = State { generation: 4, subject: Some("user-1".into()), ..before.clone() };
+        assert!(same_sign_in_after_sync(&before, &renewed), "learning the subject keeps the save");
+        assert!(same_sign_in_after_sync(&renewed, &State { generation: 5, ..renewed.clone() }));
+
+        let other = State { subject: Some("user-2".into()), ..renewed.clone() };
+        assert!(!same_sign_in_after_sync(&renewed, &other), "a different subject is a switch");
+        assert!(!same_sign_in_after_sync(&renewed, &State { subject: None, ..renewed.clone() }));
+        assert!(!same_sign_in_after_sync(&before, &State { login: 4, ..renewed.clone() }));
+        assert!(!same_sign_in_after_sync(&before, &State { signed_out_at: 3, ..renewed.clone() }));
+        assert!(!same_sign_in_after_sync(&before, &State { generation: 2, ..before.clone() }));
+        assert!(!same_sign_in_after_sync(&before, &State { issuer: "http://x".into(), ..before.clone() }));
+        assert!(!same_sign_in_after_sync(&before, &State { signed_in: false, ..before.clone() }));
+    }
 }
 
 #[cfg(test)]
@@ -561,7 +872,7 @@ mod preference_tests {
                 {"n":3,"score":"2"}, {"n":4.5,"score":2}, null, {"n":1,"score":0}]
         }).as_object().unwrap().clone();
         let snapshot = |meta| SavedReport { path: String::new(), body: "Report".into(), meta };
-        let out = payload(&snapshot(meta.clone()), Report::Critique).unwrap();
+        let out = payload(&snapshot(meta.clone()), Report::Critique, None).unwrap();
         assert_eq!(out["title"], format!("Plans {}", "界".repeat(114)));
         // A partial list never costs the upload: the panel is left out.
         assert!(out["heuristics"].is_null());
@@ -573,20 +884,62 @@ mod preference_tests {
         scored.insert("na_heuristics".into(), "7,10".into());
         scored.insert("heuristics".into(), json!([1, 2, 3, 4, 5, 6, 8, 9]
             .iter().map(|n| json!({"n": n, "score": 3})).collect::<Vec<_>>()));
-        let rows = payload(&snapshot(scored.clone()), Report::Critique).unwrap()["heuristics"].clone();
+        let rows = payload(&snapshot(scored.clone()), Report::Critique, None).unwrap()["heuristics"].clone();
         assert_eq!(rows.as_array().unwrap().len(), 10);
         assert_eq!(rows[6], json!({"n":7,"score":null}));
         assert_eq!(rows[9], json!({"n":10,"score":null}));
         assert_eq!(rows[7], json!({"n":8,"score":3}));
         scored.insert("total_score".into(), 23.into());
-        assert!(payload(&snapshot(scored), Report::Critique).unwrap()["heuristics"].is_null());
+        assert!(payload(&snapshot(scored), Report::Critique, None).unwrap()["heuristics"].is_null());
         meta.insert("title".into(), " \0\u{200d} \n".into());
         meta.insert("p2_count".into(), (-1).into());
         meta.insert("p3_count".into(), 101.into());
-        let out = payload(&snapshot(meta), Report::Critique).unwrap();
+        let out = payload(&snapshot(meta), Report::Critique, None).unwrap();
         assert!(out.get("title").is_none());
         assert!(out["counts"]["p2"].is_null());
         assert!(out["counts"]["p3"].is_null());
+    }
+
+    #[test]
+    fn admission_off_wait_outlasts_one_upload_attempt() {
+        assert!(
+            ADMISSION_OFF_WAIT > UPLOAD_ATTEMPT_CAP,
+            "critiques off/forget must outlast a single stalled upload attempt"
+        );
+    }
+
+    #[test]
+    fn uploads_offered_cache_honors_ttl_and_rejects_corrupt_entries() {
+        let home = std::env::temp_dir().join(format!(
+            "impeccable-critique-flag-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let account = Account {
+            issuer: "https://api.impeccable.style".into(),
+            home: home.clone(),
+        };
+        assert_eq!(cached_uploads_offered(&account), None);
+        keep_uploads_offered(&account, true, true);
+        assert_eq!(cached_uploads_offered(&account), Some(true));
+        keep_uploads_offered(&account, false, true);
+        assert_eq!(cached_uploads_offered(&account), Some(false));
+        // Expired timestamp reads as cache miss.
+        crate::store::write_private(
+            &account.dir().join(UPLOADS_OFFERED_FILE),
+            b"1 1\n",
+        )
+        .unwrap();
+        assert_eq!(cached_uploads_offered(&account), None);
+        // Far-future corrupt timestamp (> TTL + 60s) reads as cache miss.
+        let far_future = crate::session::now() + 999_999;
+        crate::store::write_private(
+            &account.dir().join(UPLOADS_OFFERED_FILE),
+            format!("1 {far_future}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(cached_uploads_offered(&account), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -605,6 +958,212 @@ mod preference_tests {
         assert!(!enabled(&io));
         std::fs::remove_dir_all(home).unwrap();
     }
+
+    #[test]
+    fn transient_500_retries_once_with_same_critique_id_and_succeeds() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen_ids = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                seen_ids.push(v["critiqueId"].as_str().unwrap_or("").to_string());
+                let (status_line, resp_body) = if attempt == 0 {
+                    ("HTTP/1.1 500 Internal Server Error", r#"{"error":"server_error"}"#)
+                } else {
+                    ("HTTP/1.1 200 OK", r#"{"outcome":"recorded"}"#)
+                };
+                write!(
+                    stream,
+                    "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                )
+                .unwrap();
+            }
+            seen_ids
+        });
+
+        let home = std::env::temp_dir().join(format!(
+            "critique-retry-{}",
+            crate::oauth::random_b64(12)
+        ));
+        let issuer = format!("http://127.0.0.1:{port}");
+        let account = Account {
+            issuer: issuer.clone(),
+            home: home.clone(),
+        };
+        let state = crate::store::State {
+            taste: false,
+            schema: 1,
+            scopes: vec![crate::oauth::CRITIQUES_SCOPE.to_string()],
+            issuer: issuer.clone(),
+            generation: 1,
+            signed_in: true,
+            backend: crate::store::Backend::File,
+            token_endpoint: format!("{issuer}/oauth/token"),
+            revocation_endpoint: None,
+            login: 42,
+            subject: Some("user-1".into()),
+            signed_out_at: 0,
+            file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
+        };
+        let store = crate::store::Store::new(&account);
+        let lock = store.lock_for(Duration::from_secs(2)).unwrap();
+        let env: std::collections::HashMap<String, String> = [
+            ("IMPECCABLE_HOME".into(), home.to_string_lossy().into_owned()),
+            ("IMPECCABLE_ACCOUNT_URL".into(), issuer),
+            ("IMPECCABLE_CREDENTIAL_STORE".into(), "file".into()),
+        ]
+        .into();
+        store
+            .save(
+                &lock,
+                &state,
+                &crate::store::Secret {
+                    generation: 1,
+                    access_token: "tok_test_12345".into(),
+                    refresh_token: "ref_test_12345".into(),
+                    access_expires_at: crate::session::now() + 900,
+                },
+            )
+            .unwrap();
+        drop(lock);
+        crate::uploads::seed(&account, &[crate::uploads::Kind::Critiques]);
+        keep_uploads_offered(&account, true, true);
+
+        let (mut io, _) = Io::captured("", home.clone(), env);
+        let body = json!({ "version": 1, "critiqueId": "11111111-2222-4333-8444-555555555555" });
+        let (answer, login) = send(
+            &mut io,
+            Instant::now(),
+            &(account, state),
+            "/cli/v1/critiques",
+            crate::uploads::Kind::Critiques,
+            body,
+            false,
+        )
+        .expect("send must succeed after retry");
+        assert_eq!(login, 42);
+        assert_eq!(answer.unwrap()["outcome"], "recorded");
+        let ids = server.join().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[0], "11111111-2222-4333-8444-555555555555");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn transient_500_retry_stops_when_critique_uploads_flag_turns_off() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let home = std::env::temp_dir().join(format!(
+            "critique-retry-flag-off-{}",
+            crate::oauth::random_b64(12)
+        ));
+        let issuer = format!("http://127.0.0.1:{port}");
+        let account = Account {
+            issuer: issuer.clone(),
+            home: home.clone(),
+        };
+        let server_account = account.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            // Flip the cached server flag off while attempt 0 is in flight.
+            keep_uploads_offered(&server_account, false, true);
+            let resp_body = r#"{"error":"server_error"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            )
+            .unwrap();
+            drop(stream);
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(450));
+            // Must NOT receive a second request after the flag turned off.
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        });
+
+        let state = crate::store::State {
+            taste: false,
+            schema: 1,
+            scopes: vec![crate::oauth::CRITIQUES_SCOPE.to_string()],
+            issuer: issuer.clone(),
+            generation: 1,
+            signed_in: true,
+            backend: crate::store::Backend::File,
+            token_endpoint: format!("{issuer}/oauth/token"),
+            revocation_endpoint: None,
+            login: 42,
+            subject: Some("user-1".into()),
+            signed_out_at: 0,
+            file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
+        };
+        let store = crate::store::Store::new(&account);
+        let lock = store.lock_for(Duration::from_secs(2)).unwrap();
+        let env: std::collections::HashMap<String, String> = [
+            ("IMPECCABLE_HOME".into(), home.to_string_lossy().into_owned()),
+            ("IMPECCABLE_ACCOUNT_URL".into(), issuer),
+            ("IMPECCABLE_CREDENTIAL_STORE".into(), "file".into()),
+        ]
+        .into();
+        store
+            .save(
+                &lock,
+                &state,
+                &crate::store::Secret {
+                    generation: 1,
+                    access_token: "tok_test_12345".into(),
+                    refresh_token: "ref_test_12345".into(),
+                    access_expires_at: crate::session::now() + 900,
+                },
+            )
+            .unwrap();
+        drop(lock);
+        crate::uploads::seed(&account, &[crate::uploads::Kind::Critiques]);
+        keep_uploads_offered(&account, true, true);
+
+        let (mut io, _) = Io::captured("", home.clone(), env);
+        let body = json!({ "version": 1, "critiqueId": "11111111-2222-4333-8444-555555555555" });
+        let res = send(
+            &mut io,
+            Instant::now(),
+            &(account, state),
+            "/cli/v1/critiques",
+            crate::uploads::Kind::Critiques,
+            body,
+            false,
+        );
+        assert!(matches!(res, Err(Stop::Silent)), "{res:?}");
+        assert!(server.join().unwrap(), "retry must not fire after flag flips off");
+        let _ = std::fs::remove_dir_all(home);
+    }
 }
 
 /// Credentials for the detached frame job: the sign-in the critique uploaded
@@ -612,6 +1171,9 @@ mod preference_tests {
 /// renewal or prompt: an expired or switched session simply drops frames.
 pub fn frame_session(io: &Io, login: u64, wait: Duration) -> Option<Session> {
     let (account, state) = ready(io, Some(&io.cwd)).ok()?;
+    if !uploads_offered_for(&account) {
+        return None;
+    }
     let session = Session::load_for_upload(&account, wait)?;
     if !session.matches_upload(&state)
         || session.state.login != login
@@ -630,14 +1192,39 @@ pub fn frame_request<R>(
     wait: Duration,
     send: impl FnOnce(&Client, &str) -> R,
 ) -> Option<R> {
-    // Under the lock, like a report upload: two seconds at most, so `critiques
-    // off` and `forget`, which wait three, always get their turn.
-    let wait = wait.min(Duration::from_secs(2));
+    // Under the lock, like a report upload: two seconds at most, well below
+    // `ADMISSION_OFF_WAIT` so `critiques off` and `forget` always get their turn.
+    frame_request_within(io, login, wait.min(Duration::from_secs(2)), send)
+}
+
+/// [`frame_request`] for a frame's image bytes (up to 300,000): five seconds at most, still
+/// below `ADMISSION_OFF_WAIT`, so a slower uplink still lands it.
+pub fn frame_image_request<R>(
+    io: &Io,
+    login: u64,
+    wait: Duration,
+    send: impl FnOnce(&Client, &str) -> R,
+) -> Option<R> {
+    const _: () = assert!(FRAME_IMAGE_WAIT.as_secs() < ADMISSION_OFF_WAIT.as_secs());
+    frame_request_within(io, login, wait.min(FRAME_IMAGE_WAIT), send)
+}
+
+const FRAME_IMAGE_WAIT: Duration = Duration::from_secs(5);
+
+fn frame_request_within<R>(
+    io: &Io,
+    login: u64,
+    wait: Duration,
+    send: impl FnOnce(&Client, &str) -> R,
+) -> Option<R> {
     let session = frame_session(io, login, wait)?;
     let account = session.account();
     let _admission = crate::store::Store::critique_lock_for(&account.home, Duration::ZERO).ok()?;
     // Under the lock `uploads off screenshots` also takes: a switch turned off while this job waited stops it here.
-    if !enabled(io) || !crate::uploads::allowed(io, crate::uploads::Kind::Screenshots, None) {
+    if !enabled(io)
+        || !crate::uploads::allowed_for_state(io, crate::uploads::Kind::Screenshots, None, &session.state)
+        || cached_uploads_offered(account) == Some(false)
+    {
         return None;
     }
     Some(send(&Client::with_deadline(account, wait), session.existing_access_token()?))

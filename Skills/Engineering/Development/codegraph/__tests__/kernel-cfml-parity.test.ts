@@ -31,7 +31,12 @@
  *   returns or an abort, neither of which this worker could survive.
  *
  * cfscript and cfquery are routed by default (2026-12-02: src/extraction/
- * kernel/index.ts). The routing pin and the indexed project take the default
+ * kernel/index.ts). Since 2026-12-08 a whole CFML file is routed by default
+ * too, as a document of kind `cfml` the kernel reads itself (its parity lives
+ * in kernel-document-parity.test.ts); the CFML extractor then sends parts to
+ * the kernel only for a file the document reader defers, or with the parts
+ * named alone (`CODEGRAPH_KERNEL_LANGS=cfscript,cfquery`), which is how every
+ * case here but the routing pin and the indexed project reaches them. The routing pin and the indexed project take the default
  * route; the other cases still name both languages, so they reach the kernel
  * whatever the default set holds. The full-repo sweeps
  * live in scripts/kernel-parity.mjs (fw1 / coldbox / Preside / cfwheels /
@@ -167,11 +172,25 @@ function queryBodies(source: string): string[] {
   return out;
 }
 
-/** Count the kernel's calls per language while `f` runs. */
+/**
+ * Count the kernel's calls per language while `f` runs. A whole document
+ * (`extractDocument`) counts as `<kind> document`.
+ */
 function countingKernelCalls<T>(f: (calls: { language: string; deferred: boolean }[]) => T): T {
   const kernel = getKernel();
   expect(kernel).not.toBeNull();
   const calls: { language: string; deferred: boolean }[] = [];
+  const extractDocument = kernel!.extractDocument!.bind(kernel);
+  kernel!.extractDocument = ((filePath: string, content: string, kind: string, language: string, budget?: number) => {
+    const call = { language: `${kind} document`, deferred: false };
+    calls.push(call);
+    try {
+      return extractDocument(filePath, content, kind, language, budget);
+    } catch (err) {
+      if (String(err instanceof Error ? err.message : err).includes('defer:')) call.deferred = true;
+      throw err;
+    }
+  }) as typeof extractDocument;
   const extractFile = kernel!.extractFile.bind(kernel);
   kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number) => {
     const call = { language, deferred: false };
@@ -187,6 +206,7 @@ function countingKernelCalls<T>(f: (calls: { language: string; deferred: boolean
     return f(calls);
   } finally {
     kernel!.extractFile = extractFile;
+    kernel!.extractDocument = extractDocument;
   }
 }
 
@@ -316,6 +336,31 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(result.nodes.find((n) => n.name === 'getOne')?.docstring).toBe('get one');
   });
 
+  it.each(['\n', '\r\n'])('inline <cfquery> calls keep their file columns with %j', (eol) => {
+    const first = '<cfquery name="q">SELECT #getId()#</cfquery>';
+    const second = `🦊<cfquery name="a">SELECT '🍏', #one()#, #two()#</cfquery><cfquery name="b">SELECT #three()#`;
+    const last = '  WHERE id = #four()#</cfquery>';
+    const source = [first, '<cffunction name="lookup">', second, last, '</cffunction>'].join(eol);
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    const result = countingKernelCalls((calls) => {
+      const extracted = extractFromSource('lookup.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      return extracted;
+    });
+    process.env.CODEGRAPH_KERNEL = '0';
+    expect(canon(result)).toEqual(canon(extractFromSource('lookup.cfm', source)));
+    const owner = result.nodes.find((n) => n.kind === 'function' && n.name === 'lookup');
+    expect(owner).toBeDefined();
+    expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls')).toMatchObject([
+      { referenceName: 'getId', line: 1, column: 26 },
+      { referenceName: 'one', line: 3, column: second.indexOf('one'), fromNodeId: owner!.id },
+      { referenceName: 'two', line: 3, column: second.indexOf('two'), fromNodeId: owner!.id },
+      { referenceName: 'three', line: 3, column: second.indexOf('three'), fromNodeId: owner!.id },
+      { referenceName: 'four', line: 4, column: last.indexOf('four'), fromNodeId: owner!.id },
+    ]);
+  });
+
   it('every <cfquery> body of the tag-based fixtures (cfquery)', () => {
     let calls = 0;
     for (const name of ['torture-tags.cfc', 'torture-template.cfm']) {
@@ -358,6 +403,77 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(calls.some((c) => !c.deferred), `${name}: not every part deferred`).toBe(true);
   });
 
+  it.each(['\n', '\r\n'])('inline <cfscript> calls use file columns with %j line endings', (eol) => {
+    const lines = [
+      '<p>Header</p>',
+      '😀<cfscript> firstCall("🌻");</cfscript><cfscript>  secondCall();',
+      '    laterCall();</cfscript>',
+      '  <cfscript> recoveredCall(); x = "oops;</cfscript>',
+    ];
+    const source = lines.join(eol);
+    const { result } = assertEngineParity('page.cfm', source);
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const doc = extractFromSource('page.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(doc.unresolvedReferences.map((r) => [r.referenceName, r.line, r.column])).toEqual([
+        ['firstCall', 2, lines[1]!.indexOf('firstCall')],
+        ['secondCall', 2, lines[1]!.indexOf('secondCall')],
+        ['laterCall', 3, lines[2]!.indexOf('laterCall')],
+        ['recoveredCall', 4, lines[3]!.indexOf('recoveredCall')],
+      ]);
+      expect(canon(doc)).toEqual(canon(result));
+    });
+  });
+
+  it.each(['\n', '\r\n'])('inline <cfscript> declarations use file columns with %j line breaks', (newline) => {
+    const lines = [
+      '<cfscript>function outer() { getId(); }</cfscript>',
+      '<p>😀</p><cfscript>  function spanning() {',
+      '  }',
+      '    function later() {}',
+      '</cfscript><cfscript>function kept() {} x = "oops;',
+      '</cfscript>',
+    ];
+    const source = lines.join(newline);
+    const file = 'inline.cfm';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'cfml';
+    delete process.env.CODEGRAPH_KERNEL;
+    const result = tryKernelExtract(file, source, 'cfml', 'cfml');
+    expect(result).not.toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    expect(canon(result!)).toEqual(canon(extractFromSource(file, source)));
+    expect(result!.nodes.filter((n) => n.kind === 'function').map((n) =>
+      [n.name, n.startLine, n.startColumn, n.endLine, n.endColumn]
+    )).toEqual([
+      ['outer', 1, 10, 1, lines[0].indexOf('</cfscript>')],
+      ['spanning', 2, lines[1].indexOf('function'), 3, 3],
+      ['later', 4, 4, 4, lines[3].length],
+      ['kept', 5, lines[4].indexOf('function'), 5, lines[4].indexOf('}') + 1],
+    ]);
+  });
+
+  it.each(['\n', '\r\n'])('inline <cfscript> calls keep their columns after an overrun with %j', (eol) => {
+    // The quote in the paragraph makes the tag parser read through the first close.
+    const line = '😀<cfscript>callSafe(); x="oops;</cfscript><p>he"re</p><cfscript>callEnd();</cfscript></cffunction>';
+    const source = ['<cffunction name="run">', line].join(eol);
+    const parts = assertEngineParity('Probe.cfm', source);
+    expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const doc = extractFromSource('Probe.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(doc)).toEqual(canon(parts.result));
+      expect(doc.errors.map((e) => [e.code, e.line])).toEqual([['partial_parse', 2]]);
+      const owner = doc.nodes.find((n) => n.kind === 'function' && n.name === 'run');
+      expect(owner).toBeDefined();
+      expect(doc.unresolvedReferences.map((r) => [r.referenceName, r.line, r.column, r.fromNodeId])).toEqual([
+        ['callSafe', 2, line.indexOf('callSafe'), owner!.id],
+        ['callEnd', 2, line.indexOf('callEnd'), owner!.id],
+      ]);
+    });
+  });
+
   it('a tag-based file sends its <cfscript> bodies, tag expressions and <cfquery> bodies to the kernel', () => {
     const { result, calls } = assertEngineParity('fixtures/torture-tags.cfc', read('torture-tags.cfc'));
     // Three <cfscript> bodies (one broken), two <cfquery> bodies (one broken),
@@ -382,6 +498,294 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(fromGetUsers).toEqual(expect.arrayContaining(['lcase', 'trim', 'process', 'variables.dao.save', 'getDsn', 'hasNext']));
     // The broken <cfquery> is recorded as a block that failed to parse.
     expect(result.errors.map((e) => e.code)).toContain('partial_parse');
+  });
+
+  it('agrees on live interpolations with the whole document, its parts and WASM', () => {
+    const sql = [
+      'component {',
+      '  function list() {',
+      "    queryExecute(\"select 'é😀', #first()##second()#, sqlFunction(), ##escapedSql()##, #",
+      '      third()#");',
+      '  }',
+      '}',
+    ];
+    const tags = [
+      '<cfcomponent>',
+      '  <cffunction name="render" output="true">',
+      '    <cfoutput>',
+      '      é😀 <div-#first()##second()#>',
+      '      </div-#first()##second()#>',
+      '      ##escapedTag()##',
+      '    </cfoutput>',
+      '  </cffunction>',
+      '</cfcomponent>',
+    ];
+    const fixtures = [
+      { file: 'Query.cfc', lines: sql, owner: 'Query::list', expected: [['first', 3], ['second', 3], ['third', 4]] as const },
+      { file: 'View.cfc', lines: tags, owner: 'View::render', expected: [['first', 4], ['second', 4]] as const },
+      {
+        file: 'Damaged.cfm',
+        lines: [
+          '<cfset before()><cfoutput><x-#a/# /></cfoutput><cfset after()><cfset tail()>',
+          '<cfset before()><cfoutput><x-#a().# /></cfoutput><cfset after()><cfset tail()>',
+          '<cfoutput>😀 <x-#one()##a().##two()# /><x-#a/# /><x-#three()# /></cfoutput><cfset tail()>',
+        ],
+        owner: 'Damaged.cfm',
+        expected: [
+          ['before', 1], ['after', 1], ['tail', 1], ['before', 2], ['after', 2], ['tail', 2],
+          ['one', 3], ['two', 3], ['three', 3], ['tail', 3],
+        ] as const,
+      },
+      {
+        file: 'Different.cfm',
+        lines: ['<cfoutput><#first()#>ok</#second()#></cfoutput>'],
+        owner: 'Different.cfm',
+        expected: [['first', 1], ['second', 1]] as const,
+      },
+      {
+        file: 'WrapperProc.cfc',
+        lines: [
+          '<cfprocessingdirective suppresswhitespace="yes"><cfcomponent output="true">',
+          '<cffunction name="paint"><#openIt()#>ok</#closeIt()#></cffunction></cfcomponent></cfprocessingdirective>',
+        ],
+        owner: 'WrapperProc.cfc::paint',
+        expected: [['openIt', 2], ['closeIt', 2]] as const,
+      },
+      {
+        file: 'Adjacent.cfm',
+        lines: [
+          "<cfoutput>é😀 <#same()##choose('a')#>ok",
+          "é😀 </#same()##choose('A')#>",
+          '<#first()##last()#>ok</#first()##last()#>',
+          '<x-#left()##right()#>ok</X-#left()##right()#></cfoutput>',
+        ],
+        owner: 'Adjacent.cfm',
+        expected: [['same', 1], ['choose', 1], ['choose', 2], ['first', 3], ['last', 3], ['left', 4], ['right', 4]] as const,
+      },
+      {
+        file: 'AdjacentArgs.cfm',
+        lines: [
+          "<cfoutput><#a()##b()#></#a()##c('>')#></cfoutput>",
+          "<cfoutput><#a()##b('<')#>#inside()#</#a()##b('<')#></cfoutput>",
+          '<cfoutput><#a()##b()#>#inside()#</#a()##c(#inner()#)#></cfoutput>',
+        ],
+        owner: 'AdjacentArgs.cfm',
+        expected: [
+          ['a', 1], ['b', 1], ['c', 1],
+          ['a', 2], ['b', 2], ['inside', 2],
+          ['a', 3], ['b', 3], ['inside', 3], ['c', 3], ['inner', 3],
+        ] as const,
+      },
+      {
+        file: 'QuotedTag.cfc',
+        lines: [
+          '<cfcomponent>',
+          '<cffunction name="render">',
+          '<cfset before()>',
+          "<cfoutput><x-#a()##b()#></x-#a()##c('</#d##e#>')#></cfoutput>",
+          '<cfset after()>',
+          '</cffunction>',
+          '</cfcomponent>',
+        ],
+        owner: 'QuotedTag::render',
+        expected: [['before', 3], ['a', 4], ['b', 4], ['after', 5]] as const,
+      },
+      {
+        file: 'PairedCase.cfm',
+        lines: [
+          "<cfoutput><div-#pick('a')#>ok",
+          "</div-#pick('A')#>",
+          "<div-#pick('a')#>ok</DIV-#pick('a')#>",
+          "<div-#same()##pick('a')#>ok",
+          "</DIV-#same()##pick('A')#></cfoutput>",
+          "<div-#literal('a')#>ok</div-#literal('A')#>",
+        ],
+        owner: 'PairedCase.cfm',
+        expected: [['pick', 1], ['pick', 2], ['pick', 3], ['same', 4], ['pick', 4], ['pick', 5]] as const,
+      },
+      {
+        file: 'Pair.cfc',
+        lines: [
+          '<cfcomponent>',
+          '  <cffunction name="render">',
+          '    <cfoutput><#make(first())#>',
+          '      <#same()#>ok</#same()#>',
+          '      é😀 </#make(second())#></cfoutput>',
+          '    <x-#literalStart()#>ok</x-#literalEnd()#>',
+          '  </cffunction>',
+          '</cfcomponent>',
+        ],
+        owner: 'Pair::render',
+        expected: [['make', 3], ['first', 3], ['same', 4], ['make', 5], ['second', 5]] as const,
+      },
+      { file: 'Nested.cfm', lines: ["<cfoutput><#wrap('#nested()#')# /></cfoutput>"], owner: 'Nested.cfm', expected: [['wrap', 1], ['nested', 1]] as const },
+      { file: 'Context.cfm', lines: ['<cfset startHere()><x-#literal()# /><cfoutput><x-#live()# /></cfoutput>'], owner: 'Context.cfm', expected: [['startHere', 1], ['live', 1]] as const },
+      {
+        file: 'QuotedComment.cfs',
+        lines: ['queryExecute("select #wrap(#mid(<!--- # "x" # ---> leaf())#)#, sqlOnly()");'],
+        owner: 'QuotedComment.cfs',
+        expected: [['wrap', 1], ['mid', 1], ['leaf', 1]] as const,
+      },
+      {
+        file: 'Grouped.cfs',
+        lines: [
+          'queryExecute("SELECT 😀 #bad(# FROM foo WHERE x IN (#inside()#, sqlOnly(), #after()#), sqlOnly(), #lastCol()#");',
+          'queryExecute("SELECT #wrap(#combine(#arg()#, middle(), #alt()#)#)#, sqlOnly()");',
+          'queryExecute("SELECT 😀 #bad(# FROM t WHERE field IN (##escaped()##, #first()#, sqlOnly(), #second()#) AND field = #last()#, sqlEnd(), #live()#");',
+          `queryExecute("SELECT #bad(# FROM t WHERE id IN ('#inside()#',sqlFunc(),'#after()#'), sqlEnd(), #live()#");`,
+          `queryExecute("SELECT #wrap(#join('##escaped()##', '#inside()#', middle(), '#after()#')#)#");`,
+        ],
+        owner: 'Grouped.cfs',
+        expected: [
+          ['inside', 1], ['after', 1], ['lastCol', 1],
+          ['wrap', 2], ['combine', 2], ['arg', 2], ['middle', 2], ['alt', 2],
+          ['first', 3], ['second', 3], ['last', 3], ['live', 3],
+          ['inside', 4], ['after', 4], ['live', 4],
+          ['wrap', 5], ['join', 5], ['inside', 5], ['middle', 5], ['after', 5],
+        ] as const,
+      },
+      {
+        file: 'Recovered.cfs',
+        lines: ['queryExecute("select #bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#");'],
+        owner: 'Recovered.cfs',
+        expected: [['safe', 1]] as const,
+      },
+      { file: 'Quotes.cfs', lines: [`queryExecute("select #wrap('it''s #nested()#')#, ##literal()##");`], owner: 'Quotes.cfs', expected: [['wrap', 1], ['nested', 1]] as const },
+      {
+        file: 'Comments.cfs',
+        lines: [
+          `queryExecute("select #wrap(/* don't */ here())#, abs(3), #other(/* it's ok */ ok())#");`,
+          `queryExecute("select #second(// don't #ignored()#\r`,
+          `  inner())#, abs(3), #live()#");`,
+          `queryExecute("select #last(// don't\u2028 finalCall())#, abs(3), #after()#");`,
+          `queryExecute("select #wrap(<!--- don't <!--- #ignored()# ---> 😀 ---> here())#, #live()#");`,
+          `queryExecute("select #a /#, #after()#, #tail()#");`,
+        ],
+        owner: 'Comments.cfs',
+        expected: [
+          ['wrap', 1], ['here', 1], ['other', 1], ['ok', 1], ['second', 2], ['inner', 3], ['live', 3],
+          ['last', 4], ['finalCall', 4], ['after', 4], ['wrap', 5], ['here', 5], ['live', 5], ['after', 6], ['tail', 6],
+        ] as const,
+      },
+    ];
+    for (const { file, lines, owner, expected } of fixtures) {
+      const source = lines.join('\n');
+      const parts = assertEngineParity(file, source);
+      expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      countingKernelCalls((calls) => {
+        const result = extractFromSource(file, source);
+        expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+        expect(canon(result)).toEqual(canon(parts.result));
+        const method = result.nodes.find((node) => node.qualifiedName === owner);
+        expect(method).toBeDefined();
+        expect(result.unresolvedReferences.map((ref) => [ref.referenceName, ref.line, ref.column, ref.fromNodeId])).toEqual(
+          expected.map(([name, line]) => [name, line, lines[line - 1].indexOf(name + '('), method?.id]),
+        );
+      });
+    }
+  });
+
+  it('keeps nested queryExecute calls in emission order through both query batches', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      `    queryExecute("select é😀 #wrap(queryExecute('select é😀 #same()#'),`,
+      `      queryExecute('select`,
+      `        é😀 #same()#'), queryExecute('select ##hidden()##, #last()#'))#, #tail()#", [bindIt()]);`,
+      `    queryExecute("select #bad(# FROM sqlOnly() LIMIT #retry(queryExecute('select #safe()#'))# OFFSET #)#");`,
+      '  }',
+      '  function again() {',
+      `    queryExecute("select #outer(queryExecute('select #bad(# FROM sqlOnly() LIMIT #live()# OFFSET #)#'))#");`,
+      '  }',
+      '}',
+    ];
+    const source = lines.join('\r\n');
+    const file = 'Nested.cfc';
+    const part = assertPartParity(file, source, 'cfscript', 4);
+    expect(part.errors).toEqual([]);
+    const owners = new Map(part.nodes.map((node) => [node.id, node.qualifiedName]));
+    // The CFML document reader supplies the class name after part extraction.
+    const call = (name: string, line: number, method = 'run') =>
+      ['calls', name, line, lines[line - 1].indexOf(name + '('), `<anonymous>::${method}`];
+    expect(part.unresolvedReferences.map((ref) =>
+      [ref.referenceKind, ref.referenceName, ref.line, ref.column, owners.get(ref.fromNodeId)],
+    )).toEqual([
+      call('bindIt', 5), call('wrap', 3), call('same', 3), call('same', 5), call('last', 5), call('tail', 5),
+      call('retry', 6), call('safe', 6), call('outer', 9, 'again'), call('live', 9, 'again'),
+    ]);
+  });
+
+  it.each([
+    `it's there <div title="#kept()#"></div> isn't`,
+    `it's there <#kept()#></#kept()#> isn't`,
+    'go to https://example.test/<div title="#kept()#"></div>\r\n',
+  ])('preserves live HTML in %j with the whole document, its parts and WASM', (markup) => {
+    const file = 'Damaged.cfm';
+    const source = `<cfoutput><#a()##b()#>#inside()#</#a()##c()>${markup}#>#tail()#</cfoutput>`;
+    const parts = assertEngineParity(file, source);
+    expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const result = extractFromSource(file, source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(result)).toEqual(canon(parts.result));
+      const page = result.nodes.find((node) => node.kind === 'file');
+      expect(page).toBeDefined();
+      const lines = source.split('\r\n');
+      const tailRow = lines.length - 1;
+      expect(result.unresolvedReferences
+        .filter((r) => r.referenceKind === 'calls')
+        .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+        .toEqual([
+          ['a', 1, lines[0]!.indexOf('a('), page?.id],
+          ['b', 1, lines[0]!.indexOf('b('), page?.id],
+          ['inside', 1, lines[0]!.indexOf('inside('), page?.id],
+          ['a', 1, lines[0]!.lastIndexOf('a('), page?.id],
+          ['kept', 1, lines[0]!.indexOf('kept('), page?.id],
+          ['tail', tailRow + 1, lines[tailRow]!.indexOf('tail('), page?.id],
+        ]);
+    });
+  });
+
+  it('keeps nested SQL interpolation calls in their methods across a malformed expression', () => {
+    const lines = [
+      'component {',
+      '  function first() {',
+      '    queryExecute("select é😀 #foo(x, #bar()#, #baz()#)#, #broken((#");',
+      '    queryExecute("select #outer(#inner(<!--- #hidden()# <!--- # ---> 😀 ---> ok())#)#, #later()#");',
+      '    queryExecute("select #wrap(#child(/* # hidden() */ firstArg(), // # hidden()',
+      '        lastArg())#)#, #after()#");',
+      '    queryExecute("select #bad(# AS x, sqlOnly(), #safe()# AS y, #)#, #endHere()#");',
+      '    queryExecute("select 😀 #wrap(#mid(<!--- # "x" # ---> leaf())#)#, sqlOnly(), #lastCol()#");',
+      '    queryExecute("select #bad(# AND sqlOnly() IS NOT NULL AND #safe()# AND #)#, #tailCol(#nested()#)#");',
+      '  }',
+      '  function second() {',
+      '    queryExecute("select #live()#, literal(), #tail()#");',
+      '  }',
+      '}',
+    ];
+    const file = 'Bounds.cfc';
+    const source = lines.join('\r\n');
+    const parts = assertEngineParity(file, source);
+    expect(parts.calls).toEqual([{ language: 'cfscript', deferred: false }]);
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const result = extractFromSource(file, source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(result)).toEqual(canon(parts.result));
+      const owners = new Map(result.nodes.map((node) => [node.id, node.qualifiedName]));
+      expect(result.unresolvedReferences.map((ref) => [ref.referenceKind, ref.referenceName, ref.line, ref.column, owners.get(ref.fromNodeId)])).toEqual([
+        ...['foo', 'bar', 'baz'].map((name) => ['calls', name, 3, lines[2].indexOf(name), 'Bounds::first']),
+        ...['outer', 'inner', 'ok', 'later'].map((name) => ['calls', name, 4, lines[3].indexOf(name), 'Bounds::first']),
+        ...['wrap', 'child', 'firstArg'].map((name) => ['calls', name, 5, lines[4].indexOf(name), 'Bounds::first']),
+        ...['lastArg', 'after'].map((name) => ['calls', name, 6, lines[5].indexOf(name), 'Bounds::first']),
+        ...['safe', 'endHere'].map((name) => ['calls', name, 7, lines[6].indexOf(name), 'Bounds::first']),
+        ...['wrap', 'mid', 'leaf', 'lastCol'].map((name) => ['calls', name, 8, lines[7].indexOf(name), 'Bounds::first']),
+        ...['safe', 'tailCol', 'nested'].map((name) => ['calls', name, 9, lines[8].indexOf(name), 'Bounds::first']),
+        ...['live', 'tail'].map((name) => ['calls', name, 12, lines[11].indexOf(name), 'Bounds::second']),
+      ]);
+    });
   });
 
   it('files with parse errors are read by the kernel (they deferred before): the reference result, part and engine path', () => {
@@ -443,7 +847,9 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtractRaw('fixtures/torture.cfs', read('torture.cfs'), 'cfscript')).not.toBeNull();
-    // A `.cfc`/`.cfm` file is language `cfml`, which the kernel does not take.
+    // A `.cfc`/`.cfm` file is language `cfml`, a document the kernel takes
+    // only when `cfml` is routed (by default: kernel-document-parity.test.ts),
+    // not with the parts named alone.
     expect(kernelRoutes('cfml' as never)).toBe(false);
   });
 
@@ -452,7 +858,9 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
   // (kernel/index.ts). With no variable set the parts go to the kernel and the
   // result is the reference's; CODEGRAPH_KERNEL=0 still sends every part to
   // the reference, even with CODEGRAPH_KERNEL_LANGS=all; routing them by name
-  // is the same as the default.
+  // is the same as the default. Since 2026-12-08 the default reads each file
+  // whole, a document (`cfml document`), and the parts reach the kernel one by
+  // one when they are named alone: both give the reference's result.
   it('is routed by default: the default route gives the reference result, and CODEGRAPH_KERNEL=0 is the reference', () => {
     const languagesCalled: Record<string, string[]> = {};
     // A tag file with a <cfscript> body and a <cfquery> body, a bare-script
@@ -477,32 +885,29 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
         expect(tryKernelExtractRaw(`fixtures/${name}`, source, 'cfscript')).toBeNull();
         expect(calls, `${name}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
 
-        // A clean environment: the parts go to the kernel, and the result is the reference's.
+        // A clean environment: the file goes to the kernel whole, and the result is the reference's.
         delete process.env.CODEGRAPH_KERNEL;
         delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(true);
         expect(kernelRoutes('cfquery')).toBe(true);
         expect(kernelRoutes('java')).toBe(true);
-        // The tag walk stays the CFML extractor's own.
+        // The tag walk is the kernel's too: a CFML file is a document.
+        expect(kernelRoutes('cfml' as never)).toBe(true);
+        calls.length = 0;
+        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        expect(calls, name).toEqual([{ language: 'cfml document', deferred: false }]);
+
+        // The parts routed by name: each part read by the kernel, the same result.
+        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
         expect(kernelRoutes('cfml' as never)).toBe(false);
         calls.length = 0;
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
         expect(calls.length, name).toBeGreaterThan(0);
         expect(calls.some((c) => !c.deferred), name).toBe(true);
-        const byDefault = calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`);
         languagesCalled[name] = [...new Set(calls.map((c) => c.language))].sort();
-
-        // Routed by name: the same parts read by the kernel, the same result.
-        // (The one-slot defer memo still holds the last part that deferred, so
-        // that one is not sent again.)
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
-        calls.length = 0;
-        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
-        const readParts = (list: string[]) => list.filter((c) => !c.endsWith(' deferred'));
-        expect(readParts(calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`)), name).toEqual(readParts(byDefault));
       });
     }
-    // Each kind of part reaches the kernel on the default route.
+    // Each kind of part reaches the kernel with the parts named alone.
     expect(languagesCalled['torture-template.cfm']).toEqual(['cfquery', 'cfscript']);
     expect(languagesCalled['torture-tags.cfc']).toEqual(['cfquery', 'cfscript']);
     expect(languagesCalled['torture.cfs']).toEqual(['cfscript']);

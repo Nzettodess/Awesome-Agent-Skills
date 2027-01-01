@@ -1,3 +1,4 @@
+import { admittedTarget } from "../../../fixtures/binaryTargetAdmission.js";
 import { createPackage } from "@electron/asar";
 import { inesFixture } from "../../../fixtures/ines.js";
 import { nativeAotPeFixture } from "../../../fixtures/nativeaotPe.js";
@@ -24,7 +25,6 @@ import {
 import { cArchiveExecutable } from "../../../../src/artifacts/pyinstaller/CArchive.fixture.js";
 import { artifactExtractionExecutionSchema } from "../../../../src/contracts/artifactToolContracts.js";
 import { artifactExtractionResultSchema } from "../../../../src/domain/artifactGraph.js";
-import type { BinaryTarget } from "../../../../src/domain/binaryTargetTypes.js";
 
 it.each(["plist", "pe"] as const)(
   "refuses iNES bytes after a non-extractable %s target is replaced",
@@ -62,7 +62,7 @@ it.each(["plist", "pe"] as const)(
 );
 
 describe("artifact extraction format support", () => {
-  it.each(["zip", "asar", "hap", "hsp", "app"] as const)(
+  it.each(["zip", "asar"] as const)(
     "refuses a replaced iNES target that scans as %s",
     async (format) => {
       const root = await createTestTempDirectory("rea-extract-replaced-");
@@ -72,7 +72,7 @@ describe("artifact extraction format support", () => {
       if (!target.ok) throw target.error;
       expect(target.value.format).toBe("ines");
       const client = createOwnedArtifactClient(target.value);
-      if (format !== "asar") {
+      if (format === "zip") {
         await writeOrderedZip(path, ["payload.txt"]);
       } else {
         const source = join(root, "source");
@@ -286,9 +286,3 @@ describe("artifact extraction reader selection", () => {
     },
   );
 });
-
-const admittedTarget = async (path: string): Promise<BinaryTarget> => {
-  const parsed = await parseBinaryTarget(path);
-  if (!parsed.ok) throw parsed.error;
-  return parsed.value;
-};

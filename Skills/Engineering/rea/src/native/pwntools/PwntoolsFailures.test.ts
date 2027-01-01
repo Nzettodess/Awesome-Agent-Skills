@@ -11,13 +11,33 @@ import {
 } from "../../domain/native/pwntoolsResourceLimits.js";
 import { DEFAULT_PWNTOOLS_TIMEOUT_MS } from "../../domain/native/nativeDeadlines.js";
 
-// The bridge's omitted file-size cap follows its omitted output allowance.
 const DEFAULT_FILE_BYTES = PWNTOOLS_LIMITS.output_bytes;
 
 const pwntoolsDecoderFailure = (
   cause: unknown,
   ...phase: Parameters<typeof pwntoolsFailureDialect>
 ) => classifyProviderFailure(cause, pwntoolsFailureDialect(...phase));
+
+const inputLimitProjection = (
+  limits: Omit<
+    NonNullable<Parameters<typeof pwntoolsFailureDialect>[4]>,
+    "operation" | "providerId"
+  >,
+) =>
+  projectAnalysisError(
+    pwntoolsDecoderFailure(
+      new ArtifactReaderFailure(
+        "limit",
+        "artifact exceeds the input allowance",
+        { boundary: "file-size" },
+      ),
+      "artifact-read",
+      "/selected",
+      "/python",
+      {},
+      { operation: "inspect_binary_layout", providerId: "pwntools", ...limits },
+    ),
+  );
 
 it.each([undefined, null, false, 0, "stop", { stop: true }, new Error("stop")])(
   "preserves opaque cancellation from command and artifact owners: %s",
@@ -41,28 +61,11 @@ it.each([undefined, null, false, 0, "stop", { stop: true }, new Error("stop")])(
 );
 
 it("keeps the caller-selected pwntools input-limit source", () => {
-  const projected = projectAnalysisError(
-    pwntoolsDecoderFailure(
-      new ArtifactReaderFailure(
-        "limit",
-        "artifact exceeds the input allowance",
-        { boundary: "file-size" },
-      ),
-      "artifact-read",
-      "/selected",
-      "/python",
-      {},
-      {
-        operation: "inspect_binary_layout",
-        providerId: "pwntools",
-        producerLimits: resolvePwntoolsLimits(undefined, 4096),
-        inputBytesSource: "request",
-        omittedInputBytes: 67_108_864,
-      },
-    ),
-  );
-  // The per-call parameter stopped the read, so the limit names it and the
-  // ceiling that applies when it is omitted, not the registered setting.
+  const projected = inputLimitProjection({
+    producerLimits: resolvePwntoolsLimits(undefined, 4096),
+    inputBytesSource: "request",
+    omittedInputBytes: 67_108_864,
+  });
   expect(projected.details?.limit).toStrictEqual({
     control_kind: "parameter",
     parameter: "producer_limits.input_bytes",
@@ -80,28 +83,11 @@ it("keeps the caller-selected pwntools input-limit source", () => {
 });
 
 it("keeps the setting limit when omitting the per-call ceiling would fail configuration", () => {
-  const projected = projectAnalysisError(
-    pwntoolsDecoderFailure(
-      new ArtifactReaderFailure(
-        "limit",
-        "artifact exceeds the input allowance",
-        { boundary: "file-size" },
-      ),
-      "artifact-read",
-      "/selected",
-      "/python",
-      {},
-      {
-        operation: "inspect_binary_layout",
-        providerId: "pwntools",
-        producerLimits: resolvePwntoolsLimits(undefined, 4096),
-        inputBytesSource: "request",
-        omittedInputBytes: undefined,
-      },
-    ),
-  );
-  // No usable default exists, so no parameter limit with an invented
-  // default_value is reported.
+  const projected = inputLimitProjection({
+    producerLimits: resolvePwntoolsLimits(undefined, 4096),
+    inputBytesSource: "request",
+    omittedInputBytes: undefined,
+  });
   expect(projected.details?.limit).not.toHaveProperty("control_kind");
   expect(projected.details?.limit).toMatchObject({
     setting: "pwntools.max_input_bytes",
@@ -111,25 +97,10 @@ it("keeps the setting limit when omitting the per-call ceiling would fail config
 });
 
 it("names a runtime pwntools ceiling instead of the built-in default", () => {
-  const projected = projectAnalysisError(
-    pwntoolsDecoderFailure(
-      new ArtifactReaderFailure(
-        "limit",
-        "artifact exceeds the input allowance",
-        { boundary: "file-size" },
-      ),
-      "artifact-read",
-      "/selected",
-      "/python",
-      {},
-      {
-        operation: "inspect_binary_layout",
-        providerId: "pwntools",
-        producerLimits: resolvePwntoolsLimits(undefined, 67_108_864),
-        inputBytesSource: "runtime",
-      },
-    ),
-  );
+  const projected = inputLimitProjection({
+    producerLimits: resolvePwntoolsLimits(undefined, 67_108_864),
+    inputBytesSource: "runtime",
+  });
   expect(projected.details?.limit).toMatchObject({
     setting: "pwntools.max_input_bytes",
     effective_value: 67_108_864,
@@ -138,7 +109,6 @@ it("names a runtime pwntools ceiling instead of the built-in default", () => {
     update_mode: "runtime",
     parameter: "producer_limits.input_bytes",
   });
-  // The operation that changes a runtime setting is part of the recovery.
   expect(projected.remediation.action).toContain("update_analysis_settings");
 });
 
@@ -171,8 +141,6 @@ it("distinguishes the wall deadline from caller-selected producer resource budge
       },
     },
   });
-  // The independent producer budgets have no structured field on a deadline
-  // failure, so the recovery states their selected values.
   expect(projected.remediation.action).toContain(
     `cpu_seconds=${String(PWNTOOLS_LIMITS.cpu_seconds)}`,
   );
@@ -205,8 +173,6 @@ it("names the reported file-size allowance instead of address space", () => {
       },
     ),
   );
-  // The file-size resource and its cap identify the exhausted allowance; the
-  // reported address-space value stays a reported fact, not the control.
   expect(projected).toMatchObject({
     code: "resource_constraint",
     details: {
@@ -215,12 +181,6 @@ it("names the reported file-size allowance instead of address space", () => {
         address_space_bytes: 1_111,
         cpu_seconds: 2,
         file_size_bytes: 4_096,
-      },
-      limit: {
-        control_kind: "parameter",
-        parameter: "producer_limits.file_bytes",
-        effective_value: DEFAULT_FILE_BYTES,
-        default_value: DEFAULT_FILE_BYTES,
       },
     },
   });
@@ -247,11 +207,11 @@ it("reports the selected output allowance as the omitted file-size default", () 
       },
     ),
   );
-  expect(projected.details?.limit).toMatchObject({
-    parameter: "producer_limits.file_bytes",
-    effective_value: outputBytes,
-    default_value: outputBytes,
-  });
+  expect(projected.details?.limit).toBeUndefined();
+  expect(projected.remediation.action).toContain(String(outputBytes));
+  expect(projected.remediation.action).toContain(
+    "only when that requested policy was limiting",
+  );
 });
 
 it("binds diagnostic_bytes as the only control of the command output budget", () => {
@@ -279,7 +239,6 @@ it("binds diagnostic_bytes as the only control of the command output budget", ()
       },
     ),
   );
-  // output_bytes bounds the reply file, not this budget.
   expect(projected).toMatchObject({
     code: "resource_constraint",
     details: {
@@ -295,7 +254,7 @@ it("binds diagnostic_bytes as the only control of the command output budget", ()
   });
 });
 
-it("names the file-size cap when SIGXFSZ has no reported limit", () => {
+it("keeps the configured file-size cap separate from an unknown effective EFBIG limit", () => {
   const projected = projectAnalysisError(
     pwntoolsDecoderFailure(
       new OwnedCommandFailure("process", "efbig", {
@@ -315,12 +274,14 @@ it("names the file-size cap when SIGXFSZ has no reported limit", () => {
     details: {
       resource: "file-size",
       reported_limits: null,
-      limit: {
-        parameter: "producer_limits.file_bytes",
-        effective_value: DEFAULT_FILE_BYTES,
-      },
+      diagnostics: { configured_file_bytes: DEFAULT_FILE_BYTES },
     },
   });
+  expect(projected.details?.limit).toBeUndefined();
+  expect(projected.details?.refusal).toBeUndefined();
+  expect(projected.remediation.action).toContain(
+    "effective file_size_bytes limit was not reported",
+  );
 });
 
 it("names memory in the marker recovery for an allocation failure", () => {
@@ -342,7 +303,6 @@ it("names memory in the marker recovery for an allocation failure", () => {
     code: "resource_constraint",
     details: { resource: "memory", reported_limits: null },
   });
-  // No structured limit names the memory budget, so the recovery states it.
   expect(projected.remediation.action).toContain(
     `address_space_bytes=${String(PWNTOOLS_LIMITS.address_space_bytes)}`,
   );
@@ -357,8 +317,6 @@ it("retains legacy owner causes without guessing cancellation from error text", 
     "decoder",
     "/selected",
   );
-  // The shared outcome owner keeps the unannotated failure itself as the
-  // reason, so the owner's cause stays one step down.
   expect(result.cause).toBeInstanceOf(OwnedCommandFailure);
   expect((result.cause as OwnedCommandFailure).cause).toBe(reason);
   const physical = Object.assign(new Error("physical failure"), {
@@ -372,7 +330,6 @@ it("retains legacy owner causes without guessing cancellation from error text", 
 it.each(["ENOEXEC", "EACCES"])(
   "reports a launcher's %s refusal as the selected Python being unavailable",
   (code) => {
-    // Node throws ENOEXEC with a bare `spawn` syscall; the launcher names it.
     const refusal = Object.assign(new Error(`spawn ${code}`), {
       code,
       syscall: "spawn /python",
@@ -456,3 +413,52 @@ it("restricts the verified host profile to Linux x64", () => {
   expect(pwntoolsHostSupported("linux", "arm64")).toBe(false);
   expect(pwntoolsHostSupported("darwin", "x64")).toBe(false);
 });
+
+it.each(["SIGXCPU", "SIGXFSZ"] as const)(
+  "keeps %s recovery conditional when inherited limits may be tighter",
+  (signal) => {
+    for (const effective of [
+      undefined,
+      {
+        address_space_bytes: 1024,
+        cpu_seconds: 1,
+        file_size_bytes: 1,
+      },
+    ]) {
+      const error = pwntoolsDecoderFailure(
+        new OwnedCommandFailure("process", signal, {
+          stdout: { text: "", bytes: 0, observedBytes: 0 },
+          stderr: { text: "", bytes: 0, observedBytes: 0 },
+          exitCode: null,
+          signal,
+        }),
+        "decoder",
+        "/selected",
+        "/python",
+        effective === undefined
+          ? {}
+          : { limits: { limits: effective, failure: null } },
+        {
+          operation: "inspect_binary_layout",
+          providerId: "pwntools",
+          producerLimits: resolvePwntoolsLimits({
+            cpu_seconds: 30,
+            file_bytes: 30,
+          }),
+        },
+      );
+      for (const lifetime of ["continuing", "invocation"] as const) {
+        const projected = projectAnalysisError(error, lifetime);
+        expect(projected.details?.reported_limits).toEqual(effective ?? null);
+        expect(projected.details?.limit).toBeUndefined();
+        expect(projected.details?.refusal).toBeUndefined();
+        expect(projected.message).toContain("not independently established");
+        expect(projected.remediation.action).toContain(
+          "signal alone does not establish exhaustion",
+        );
+        expect(projected.remediation.action).toContain("inherited limit");
+        expect(projected.remediation.action).not.toContain("reached its");
+      }
+    }
+  },
+);

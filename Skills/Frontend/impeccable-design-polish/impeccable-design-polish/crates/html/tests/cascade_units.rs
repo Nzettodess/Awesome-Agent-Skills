@@ -46,9 +46,50 @@ fn normalize_color_for_check_matches_node() {
 fn meta(important: bool, specificity: [u32; 3], order: i64, inline: bool) -> DeclMeta {
     DeclMeta {
         important,
+        layer: 0,
         specificity,
         order,
         inline,
+    }
+}
+
+#[test]
+fn logical_block_spacing_preserves_pairs_and_cascade_priority() {
+    for prop in ["padding", "margin"] {
+        for value in ["24px", "24px 32px"] {
+            let mut pair: SpecifiedStore<&str> = SpecifiedStore::new();
+            apply_static_declaration(
+                &mut pair,
+                "n",
+                &format!("{prop}-block"),
+                value,
+                &meta(false, [0, 1, 0], 0, false),
+            );
+            let map = pair.get(&"n").unwrap();
+            assert_eq!(map.get(&format!("{prop}Top")).unwrap().value, "24px");
+            assert_eq!(
+                map.get(&format!("{prop}Bottom")).unwrap().value,
+                if value.contains(' ') { "32px" } else { "24px" },
+            );
+        }
+        let mut specified: SpecifiedStore<&str> = SpecifiedStore::new();
+        let mut apply = |suffix: &str, value: &str, important: bool, order: i64| {
+            apply_static_declaration(
+                &mut specified,
+                "n",
+                &format!("{prop}{suffix}"),
+                value,
+                &meta(important, [0, 1, 0], order, false),
+            );
+        };
+        apply("-block", "24px 32px", false, 0);
+        apply("-top", "8px", false, 1);
+        apply("-block-start", "16px", true, 2);
+        apply("-block", "0", false, 3);
+        apply("-block-end", "12px", false, 4);
+        let map = specified.get(&"n").unwrap();
+        assert_eq!(map.get(&format!("{prop}Top")).unwrap().value, "16px");
+        assert_eq!(map.get(&format!("{prop}Bottom")).unwrap().value, "12px");
     }
 }
 
@@ -802,7 +843,7 @@ fn background_longhands_ride_beside_the_expansion() {
 #[test]
 fn a_foreign_sheet_resolves_its_urls_against_itself() {
     use impeccable_html::cascade::rules::{
-        collect_static_css_rules, collect_static_css_rules_from, UrlBase,
+        collect_static_css_rules, collect_static_css_rules_from, LayerOrder, UrlBase,
     };
 
     let css = concat!(
@@ -818,7 +859,7 @@ fn a_foreign_sheet_resolves_its_urls_against_itself() {
         ":root { --hero: url(\"../img/hero.jpg\") ; --tint: rgba(0, 0, 0, 0.4); --note: \"url(k.png)\" }\n",
     );
     let base = UrlBase::new("/site/css", "/site");
-    let rules = collect_static_css_rules_from(css, 40, Some(&base));
+    let rules = collect_static_css_rules_from(css, 40, Some(&base), &mut LayerOrder::default());
     let value = |selector: &str, prop: &str| -> String {
         rules
             .iter()
@@ -864,11 +905,12 @@ fn a_foreign_sheet_resolves_its_urls_against_itself() {
         ".a { background: url(light.png) }",
         0,
         Some(&UrlBase::new("/site", "/site/pages")),
+        &mut LayerOrder::default(),
     );
     assert_eq!(up[0].declarations[0].value, "url(../light.png)");
     assert_eq!(
         collect_static_css_rules(css),
-        collect_static_css_rules_from(css, 0, None)
+        collect_static_css_rules_from(css, 0, None, &mut LayerOrder::default())
     );
     assert_eq!(
         collect_static_css_rules(css)[0].declarations[0].value,

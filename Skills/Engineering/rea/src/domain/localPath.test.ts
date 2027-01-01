@@ -107,8 +107,6 @@ it("matches the host path module for absolute local paths", () => {
 });
 
 it("keeps the Windows absolute-path pattern valid in every client mode", () => {
-  // Annex B and `u` accept an unescaped `/` inside a class; `v` does not, and a
-  // client that compiles advertised patterns rejects the complete tools request.
   for (const flags of ["", "u", "v"])
     expect(
       () => new RegExp(windowsAbsolutePathPattern.source, flags),
@@ -128,6 +126,29 @@ it("keeps the Windows absolute-path pattern valid in every client mode", () => {
       "/absolute/path",
     ]),
   );
+});
+
+it("distinguishes drive roots from drive-relative and non-drive prefixes", () => {
+  const drives = Array.from({ length: 128 }, (_, code) =>
+    String.fromCharCode(code),
+  );
+  for (const drive of [...drives, "", "é", "Δ", "AB", "Ａ", "😀"]) {
+    for (const tail of [
+      ":",
+      ":/",
+      "/",
+      "::/",
+      "relative",
+      ":relative",
+      ":\\dir",
+      "\\dir",
+    ]) {
+      const path = drive + tail;
+      expect(windowsAbsolutePathPattern.test(path), JSON.stringify(path)).toBe(
+        win32.isAbsolute(path),
+      );
+    }
+  }
 });
 
 it("rejects unpaired surrogates while preserving representable Unicode paths", () => {

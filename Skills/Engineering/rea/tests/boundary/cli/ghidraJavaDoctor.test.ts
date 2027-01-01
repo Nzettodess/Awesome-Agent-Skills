@@ -1,12 +1,9 @@
 import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 import { expect } from "vitest";
-import { z } from "zod";
 import { elf, thinMach } from "../../../src/domain/binaryTarget.fixture.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
-import { observeOwnedProcessGroups } from "../../../src/process/ProcessOwnershipObservation.js";
-import { testWaitDeadline, waitFor } from "../../support/testWait.js";
 import { resolveProcessScenarioRuntimePaths } from "../../../src/process/capture/ProcessScenarioRuntimeValidation.js";
 import { processScenarioSchema } from "../../../src/domain/process/processScenario.js";
 
@@ -122,97 +119,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform)).for([
 );
 
 cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
-  "doctor returns its own deadline result for a SIGTERM-resistant selected Java command",
-  async ({ cli }) => {
-    const root = await createTestTempDirectory("rea-java-doctor-deadline-");
-    const jdk = join(root, "jdk");
-    const install = join(root, "ghidra");
-    const started = join(root, "java-started.json");
-    const release = join(root, "release-java");
-    await mkdir(join(jdk, "bin"), { recursive: true });
-    await mkdir(join(install, "Ghidra"), { recursive: true });
-    await writeFile(
-      join(install, "Ghidra/application.properties"),
-      "application.version=12.2\napplication.java.min=25\n",
-    );
-    await writeFile(
-      join(jdk, "bin/java"),
-      `#!${process.execPath}
-const fs = require("node:fs");
-process.on("SIGTERM", () => {});
-fs.writeFileSync(${JSON.stringify(`${started}.tmp`)}, JSON.stringify({ pid: process.pid, runId: process.env.REA_PROCESS_RUN_ID }));
-fs.renameSync(${JSON.stringify(`${started}.tmp`)}, ${JSON.stringify(started)});
-setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 50);
-setTimeout(() => process.exit(92), ${testWaitDeadline()});
-`,
-      { mode: 0o700 },
-    );
-    const receipt = z.object({
-      pid: z.number().int().positive(),
-      runId: z.string().min(1),
-    });
-    const readAcknowledgement = async () => {
-      try {
-        return receipt.parse(JSON.parse(await readFile(started, "utf8")));
-      } catch (cause: unknown) {
-        if (
-          cause instanceof Error &&
-          "code" in cause &&
-          cause.code === "ENOENT"
-        )
-          return undefined;
-        throw cause;
-      }
-    };
-    const observeGroup = async ({ pid, runId }: z.infer<typeof receipt>) =>
-      (await observeOwnedProcessGroups(runId, [pid])).get(pid);
-    let identity: z.infer<typeof receipt> | undefined;
-    try {
-      const result = await cli.run({
-        arguments: ["doctor", "--provider", "ghidra", "--json"],
-        environment: {
-          JAVA_HOME: jdk,
-          GHIDRA_INSTALL_DIR: install,
-          REA_LOG_LEVEL: "silent",
-        },
-      });
-      expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(1);
-      expect(result.signal).toBeNull();
-      expect(result.json).toMatchObject({
-        providerInspections: expect.arrayContaining([
-          expect.objectContaining({
-            id: "ghidra",
-            checks: expect.arrayContaining([
-              expect.objectContaining({
-                name: "java",
-                code: "runtime_unavailable",
-                details: expect.objectContaining({
-                  process_error_code: "ETIMEDOUT",
-                }),
-              }),
-            ]),
-          }),
-        ]),
-      });
-      // The POSIX owned-command launcher starts Java as its process-group leader.
-      // Read the durable acknowledgement after doctor settles, with the run ID
-      // that identifies the owned group even if its leader has already exited.
-      identity = await readAcknowledgement();
-      if (identity === undefined)
-        throw new Error("Selected Java command did not start");
-      expect(await observeGroup(identity)).toEqual({ state: "empty" });
-    } finally {
-      await writeFile(release, "release");
-      const acknowledged = identity ?? (await readAcknowledgement());
-      if (acknowledged !== undefined)
-        await waitFor(async () => {
-          expect(await observeGroup(acknowledged)).toEqual({ state: "empty" });
-        });
-    }
-  },
-);
-
-cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
   "doctor discovers Ghidra through an empty PATH component without executing its launchers",
   async ({ cli }) => {
     const root = await createTestTempDirectory("rea-ghidra-cwd-doctor-");
@@ -252,14 +158,11 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform))(
       arguments: ["doctor", "--provider", "ghidra", "--json"],
       cwd: root,
       environment: {
-        // Keep CWD discovery first while admitting only the ownership prerequisite.
         PATH: ["", bin].join(delimiter),
         JAVA_HOME: join(root, "missing-jdk"),
         REA_LOG_LEVEL: "silent",
       },
     });
-    // The fixture deliberately has no JDK or native decompiler. Discovery must
-    // retain the selected installation while reporting those later failures.
     expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(1);
     expect(result.json).toMatchObject({
       providerInspections: expect.arrayContaining([

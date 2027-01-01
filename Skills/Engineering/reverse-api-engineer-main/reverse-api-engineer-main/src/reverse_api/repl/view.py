@@ -5,16 +5,11 @@ from __future__ import annotations
 import math
 import re
 import threading
-import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from markdown_it import MarkdownIt
-from prompt_toolkit.formatted_text import FormattedText
 from rich.console import Group, RenderableType
-from rich.markdown import Markdown
 from rich.markup import escape
 from rich.padding import Padding
 from rich.syntax import Syntax
@@ -22,144 +17,36 @@ from rich.table import Table
 from rich.text import Text
 
 from .. import __version__
-from ..theme import MODE_COLORS
-from ..utils import predates_effort, recorded_cost, usage_tokens
+from ..runs.usage import recorded_cost, usage_tokens
+from .bar import KIND_TINT, InputBar
+from .code import LANGUAGE_NAMES, first_definition
 from .logo import LOGO_COLS, logo_rows
+from .opening import AgentMarkdown
+from .state import SessionState, model_label
 from .style import (
     AMBER,
-    CHIP_INK,
-    CHIP_LAVENDER,
-    CHIP_YELLOW,
     CODE_THEME,
     DIM,
-    GAUGE_EMPTY,
     HAIRLINE,
     INK,
     INK_SOFT,
     MINT,
     PASTEL_OTHER,
-    PASTEL_READ,
-    PASTEL_RUN,
-    PASTEL_WRITE,
     PINK,
     RECEIPT_HL,
     height,
     rich_style,
     width,
 )
+from .text import escape_partial, first_words, hanging, k, link, money, readable, strip_markdown, terminal_safe
 from .transcript import Raw, Transcript
 
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 VERB_COL = 9
 INDENT = 6 + VERB_COL
 CODE_PREVIEW = 8
 OUTPUT_PREVIEW = 3
 NOTE_LINES = 3
-MENU_ROWS = 10
 TOP_PADDING = 1
-FLAP = "abcdefghijklmnopqrstuvwxyz"
-KIND_TINT = {"read": PASTEL_READ, "write": PASTEL_WRITE, "run": PASTEL_RUN, "other": PASTEL_OTHER}
-KIND_VERB = {"read": "reading the site", "write": "writing the client", "run": "testing the client", "other": "thinking"}
-LANGUAGES = {
-    ".py": "python",
-    ".js": "javascript",
-    ".mjs": "javascript",
-    ".ts": "typescript",
-    ".go": "go",
-    ".java": "java",
-    ".cs": "csharp",
-    ".php": "php",
-    ".rb": "ruby",
-    ".c": "c",
-    ".h": "c",
-    ".psm1": "powershell",
-    ".ps1": "powershell",
-    ".md": "markdown",
-    ".json": "json",
-    ".sh": "bash",
-}
-LANGUAGE_NAMES = {"csharp": "c#", "javascript": "javascript", "typescript": "typescript", "powershell": "powershell"}
-
-
-def model_label(model: str | None) -> str:
-    """Short lowercase name for a model id: claude-sonnet-5-5 reads as sonnet 5.5."""
-    if not model:
-        return "default model"
-    m = re.match(r"claude-(sonnet|opus|haiku)-(\d+)-(\d+)", model)
-    return f"{m.group(1)} {m.group(2)}.{m.group(3)}" if m else model
-
-
-def default_effort(model: str | None) -> str:
-    return "medium" if model in ("claude-opus-5-5", "claude-haiku-5-5") else "high"
-
-
-def language_for(path: str | Path) -> str:
-    return LANGUAGES.get(Path(str(path)).suffix.lower(), "text")
-
-
-def first_definition(source: str) -> int:
-    """1-based line of the first function or class, where code says the most."""
-    pattern = (
-        r"\s*(async\s+def|def|class|function|func|export\s+(default\s+)?(async\s+)?function|export\s+class"
-        r"|public\s+(static\s+)?(class|async|function))\b"
-    )
-    for n, line in enumerate(source.splitlines(), 1):
-        if re.match(pattern, line):
-            return n
-    skip = ("import ", "from ", "require(", "using ", "#include", "package ", "//", "#", "<?php")
-    lines = source.splitlines()
-    i = 0
-    if lines and lines[0].lstrip().startswith(('"""', "'''")):
-        quote = lines[0].lstrip()[:3]
-        i = 1 if lines[0].count(quote) >= 2 else next((n + 1 for n in range(1, len(lines)) if quote in lines[n]), 0)
-    while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith(skip)):
-        i += 1
-    return i + 1 if i < len(lines) else 1
-
-
-class AgentMarkdown(Markdown):
-    """Markdown without HTML, so placeholders like /lst/<make>/<model> stay visible."""
-
-    def __init__(self, markup: str, **kwargs: Any) -> None:
-        super().__init__(markup, **kwargs)
-        self.parsed = MarkdownIt().enable("strikethrough").enable("table").disable(["html_inline", "html_block"]).parse(markup)
-
-
-# Flag emoji are pairs of regional indicators; terminals draw them wider than they are counted,
-# which leaves stray characters behind on redraw. Variation selectors, joiners and skin tones
-# cause the same drift, so text gets their plain form.
-_DRIFT = re.compile("[\U0001f1e6-\U0001f1ff]{2}\\s?|[\ufe0f\u200d\U0001f3fb-\U0001f3ff]")
-
-
-def terminal_safe(text: str) -> str:
-    return _DRIFT.sub("", text)
-
-
-ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-
-
-def readable(line: str) -> str:
-    """A line of tool output, or a word for it when it is bytes rather than text, such as a compressed body.
-    Terminal colors are text: a test runner's green PASS is not binary."""
-    text = ANSI.sub("", line)
-    odd = sum(1 for ch in text if ch == "\ufffd" or (ord(ch) < 32 and ch != "\t"))
-    return "(binary data)" if text and odd * 10 > len(text) else line
-
-
-def strip_markdown(text: str) -> str:
-    """Thinking summaries come as light Markdown; a margin note shows them as plain text."""
-    text = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*", r"\1", text)  # only ** bold: __ is too often part of a name
-    return re.sub(r"(`|^#+\s+|^\s*[-*]\s+(?=\S))", "", text, flags=re.MULTILINE)
-
-
-def first_words(text: str, limit: int) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def escape_partial(text: str) -> str:
-    """Half-streamed Markdown, kept from opening a code block that has not closed yet."""
-    return text + "\n```" if text.count("```") % 2 else text
 
 
 def run_summary(run: dict[str, Any]) -> str:
@@ -169,15 +56,6 @@ def run_summary(run: dict[str, Any]) -> str:
     prompt = prompt if len(prompt) <= 44 else prompt[:43] + "…"
     cost = recorded_cost(run.get("usage")) or 0
     return f"{when}  {prompt:<44}  " + (money(cost) if cost else "")
-
-
-def link(text: str, target: Path | str) -> str:
-    """Clickable text; a relative path has no file URI, so it stays plain."""
-    if isinstance(target, Path):
-        if not target.is_absolute():
-            return escape(text)
-        target = target.as_uri()
-    return f"[link={target.replace('[', '%5B').replace(']', '%5D')}]{escape(text)}[/link]"
 
 
 class Deferred:
@@ -191,93 +69,6 @@ class Deferred:
         if self._build is not None:
             self._built, self._build = self._build(), None
         yield self._built
-
-
-@dataclass
-class Picker:
-    title: str
-    items: list[tuple[str, str, str]]  # value, label, description
-    current: str | None
-    on_pick: Callable[[str | None], None]
-    index: int = 0
-    question: bool = False  # an agent question, which ends with its run
-    multi: bool = False  # several options can be chosen, with space, before enter sends them
-    chosen: list[str] = field(default_factory=list)
-    typed: bool = False  # enter sends what was typed in the bar, when anything was
-    search: bool = False  # what is typed in the bar narrows the items
-    hint: str = ""  # shown in the empty bar: what typing does here
-
-
-@dataclass
-class SessionState:
-    mode: str = "agent"
-    sdk: str = "claude"
-    model: str | None = None
-    effort: str | None = None  # None: the model's default
-    run_id: str | None = None
-    running: bool = False  # the agent is working
-    waiting: bool = False  # a run is open and waits for a follow-up
-    verb: str = "thinking"
-    kind: str = "other"
-    started: float = 0.0
-    tokens: int = 0  # the open run's
-    cost: float = 0.0  # the session's spend
-    run_cost: float = 0.0  # the open run's, next to its tokens on the client card
-    step: int = 0
-    host: str = ""
-    client_name: str = ""
-    last_client: Path | None = None
-    queue: list[str] = field(default_factory=list)
-    scroll: int = 0  # lines scrolled up from the latest output
-    folded: bool = False  # some output was cut short, so ctrl+o has more to show
-    flash: tuple[str, float] | None = None  # a short confirmation for the status row, until its time
-    palette_index: int = 0
-    picker: Picker | None = None
-    question: Any = None  # a free-text question waiting for the next Enter
-    # The open run's own model, SDK and effort. They can differ from the selection above, which is
-    # what the next run starts with: a resumed run keeps its SDK, and /model mid-run waits for the next one.
-    run_model: str | None = None
-    run_sdk: str | None = None
-    run_effort: str | None = None
-    codex_effort: str | None = None  # None: the Codex model's default, which only its catalog knows
-    # The run engineer mode works on, (run id, prompt): the one chosen, else the latest with a HAR.
-    engineer_target: tuple[str, str] | None = None
-    engineer_chosen: bool = False
-
-    @property
-    def accent(self) -> str:
-        return MODE_COLORS.get(self.mode, PINK)
-
-    @property
-    def model_label(self) -> str:
-        return model_label(self.model)
-
-    @property
-    def effort_label(self) -> str:
-        return self.effort or default_effort(self.model)
-
-    @property
-    def has_effort(self) -> bool:
-        return self.sdk == "claude" and not predates_effort(self.model)
-
-    @property
-    def no_effort_reason(self) -> str:
-        if self.sdk == "claude":
-            return f"{model_label(self.model)} has no effort setting · /model picks one that does"
-        return f"effort is a claude setting · this session runs {self.sdk} {self.model_label}"
-
-    @property
-    def live_model_label(self) -> str:
-        """The model the next message goes to: the open run's, else the selected one."""
-        return model_label(self.run_model or self.model)
-
-    @property
-    def run_open(self) -> bool:
-        return self.running or self.waiting
-
-    def elapsed(self) -> str:
-        secs = int(time.time() - self.started) if self.started else 0
-        return f"{secs // 60}m{secs % 60:02d}s" if secs >= 60 else f"{secs}s"
 
 
 PLAN_STATUSES = {
@@ -294,41 +85,34 @@ PLAN_STATUSES = {
 }
 
 
-def hanging(mark: Text, body: Text, margin: int) -> Table:
-    """A mark right-aligned in a margin of this width, and text that wraps under itself instead of the left edge."""
-    grid = Table.grid(padding=(0, 1))
-    grid.add_column(width=margin, justify="right")
-    grid.add_column(overflow="fold")  # a path or URL breaks across lines rather than losing its end
-    grid.add_row(mark, body)
-    return grid
-
-
-def k(n: float) -> str:
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(int(n))
-
-
-def money(cost: float) -> str:
-    return "<$0.01" if 0 < cost < 0.005 else f"${cost:.2f}"
-
-
 class LedgerView:
     """A numbered ledger of tool steps with └ receipts, agent messages as Markdown, a boarding-pass card."""
 
     def __init__(self, st: SessionState, transcript: Transcript) -> None:
         self.st = st
         self.t = transcript
-        self._verb: str | None = None
-        self._verb_at = 0.0
         # A message being revealed, and what arrived after it: engines write from their thread,
         # the app reveals on its frames, so both go through this lock.
         self._lock = threading.RLock()
+        self._app_thread = threading.get_ident()
         self._live: dict[str, Any] | None = None
         self._pending: list[tuple[RenderableType | Raw, RenderableType | Raw | None]] = []
+        self.bar = InputBar(self)
 
     # writing to the transcript
 
+    def _left(self) -> bool:
+        """Whether this comes from the run /new left, still closing on its own threads: the page is the user's now."""
+        return self.st.leaving and threading.get_ident() != self._app_thread
+
+    def fold(self, more: bool = True) -> None:
+        if more and not self._left():
+            self.st.folded = True
+
     def out(self, inline: RenderableType | Raw, full: RenderableType | Raw | None = None) -> None:
         with self._lock:
+            if self._left():
+                return
             if self._live is not None:
                 self._pending.append((inline, full))  # shown once the message above has finished
                 return
@@ -347,11 +131,11 @@ class LedgerView:
 
     # streaming messages
 
-    def _message_grid(self, text: str) -> Table:
+    def _message_grid(self, text: str, links: bool = True) -> Table:
         grid = Table.grid(padding=(0, 1))
         grid.add_column(width=2, justify="right")
         grid.add_column(max_width=min(96, width() - 4))
-        grid.add_row(f"[{self.st.accent}]¶[/]", AgentMarkdown(terminal_safe(text), code_theme=CODE_THEME))
+        grid.add_row(f"[{self.st.accent}]¶[/]", AgentMarkdown(text, links=links, code_theme=CODE_THEME))
         return grid
 
     def _note_grid(self, text: str, live: bool = False, full: bool = False) -> Table:
@@ -363,7 +147,7 @@ class LedgerView:
         grid.add_column(max_width=min(92, width() - 8))
         body = Text("\n".join(shown), style=f"italic {DIM}")
         if len(shown) < len(lines) and not live:
-            self.st.folded = True
+            self.fold()
             body.append(f"\n+{len(lines) - len(shown)} lines · ctrl+o full output", style=DIM)
         grid.add_row(Text("┊", style=HAIRLINE), body)
         return grid
@@ -371,16 +155,21 @@ class LedgerView:
     def stream(self, delta: str, kind: str = "message") -> None:
         """A piece of the agent's text, or of its reasoning (kind "note"), as it is generated."""
         with self._lock:
+            if self._left():
+                return
             if self._live is not None and (self._live["closing"] or self._live["kind"] != kind):
                 self._finalize()
             if self._live is None:
                 self.gap()
                 self._live = {"target": "", "shown": 0, "closing": False, "kind": kind}
             self._live["target"] += delta
+            self.st.unanswered = ""
 
     def stream_done(self, final: str | None = None, kind: str = "message") -> None:
         """The text is complete; ``final`` replaces what streamed, or starts a reveal when nothing did."""
         with self._lock:
+            if self._left():
+                return
             # A live text that is already complete belongs to an earlier message, still being revealed.
             if self._live is not None and (self._live["kind"] != kind or self._live["closing"]):
                 self._finalize()
@@ -392,6 +181,7 @@ class LedgerView:
             if final and final.strip():
                 self._live["target"] = final
             self._live["closing"] = True
+            self.st.unanswered = ""
 
     def tick(self) -> None:
         """Reveal a little more of the live message; called on every frame of the app."""
@@ -413,7 +203,7 @@ class LedgerView:
             if live["kind"] == "note":
                 self.t.set_live(self._note_grid(partial, live=True))
             else:
-                self.t.set_live(Group(self._message_grid(escape_partial(partial) + " ▍")))
+                self.t.set_live(Group(self._message_grid(escape_partial(partial) + " ▍", links=False)))
 
     def flush_live(self) -> None:
         """Settle the live message at once, with everything that waited behind it."""
@@ -498,10 +288,14 @@ class LedgerView:
     def step(self, verb: str, target: str, kind: str = "other", path: Path | None = None, url: str | None = None) -> None:
         st = self.st
         st.step += 1
+        st.unanswered = ""
         tint = KIND_TINT.get(kind, PASTEL_OTHER)
         # One line per step: a target that wrapped would start again at the left edge, under the numbers.
         room = max(10, width() - INDENT - 2)
-        target = target if len(target) <= room else target[: room - 1] + "…"
+        # Rich renders in terminal cells, so wide characters must count as more than one.
+        preview = Text(target)
+        preview.truncate(room, overflow="ellipsis")
+        target = preview.plain
         shown = link(target, path) if path else link(target, url) if url else escape(target)
         self.out(f" [{tint}]*[/] [{DIM}]{st.step:02d}[/]  [bold {tint}]{escape(verb):<{VERB_COL}}[/] [{INK_SOFT}]{shown}[/]")
 
@@ -522,7 +316,7 @@ class LedgerView:
         # Browser tools answer in markdown; their heading marks are noise in a receipt.
         lines = [re.sub(r"^#+\s+", "", line.rstrip()) for line in lines if line.strip()] or ["done"]
         more = max(0, len(lines) - OUTPUT_PREVIEW)
-        self.st.folded = self.st.folded or more > 0
+        self.fold(more > 0)
         # The full copy is only styled if ctrl+o asks for it: tool output can run to thousands of lines.
         self.out(block(lines[:OUTPUT_PREVIEW], more, cut=True), Deferred(lambda: block(lines, 0, cut=False)))
 
@@ -533,10 +327,6 @@ class LedgerView:
             mark = Text.from_markup(f"[{HAIRLINE}]└[/] [{DIM}]{label}[/]")
             self.out(Padding(hanging(mark, Text.from_markup(f"[{INK_SOFT}]{link(str(path), path)}[/]"), len(label) + 2), (0, 0, 0, INDENT)))
 
-    def docs_ready(self, path: Path) -> None:
-        body = Text.from_markup(f"[bold {INK}]{link(path.name, path)}[/] [italic {PINK}]documentation ready[/]")
-        self.out(Padding(hanging(Text("*", style=self.st.accent), body, 1), (0, 0, 0, 1)))
-
     def copied(self, folder: Path) -> None:
         mark = Text("copied to", style=DIM)
         self.out(Padding(hanging(mark, Text.from_markup(f"[{INK_SOFT}]{link(str(folder), folder)}[/]"), len("copied to")), (0, 0, 0, 3)))
@@ -545,14 +335,15 @@ class LedgerView:
         """Written code, previewed from its first definition; ctrl+o shows all of it."""
         total = source.count("\n") + 1
         first = first_definition(source)
-        self.st.folded = self.st.folded or total > CODE_PREVIEW
+        hidden = total - min(CODE_PREVIEW, max(0, total - first + 1))
+        self.fold(hidden > 0)
         preview = Syntax(
             source, language, theme=CODE_THEME, line_numbers=True, line_range=(first, first + CODE_PREVIEW - 1), background_color="default"
         )
         full = Syntax(source, language, theme=CODE_THEME, line_numbers=True, background_color="default")
         parts: list[RenderableType] = [Padding(preview, (0, 0, 0, INDENT))]
-        if total > CODE_PREVIEW:
-            parts.append(Text.assemble(" " * (INDENT + 2), (f"+{total - CODE_PREVIEW} lines · ctrl+o full output", DIM)))
+        if hidden:
+            parts.append(Text.assemble(" " * (INDENT + 2), (f"+{hidden} lines · ctrl+o full output", DIM)))
         self.out(Group(*parts), Padding(full, (0, 0, 0, INDENT)))
 
     def diff(self, removed: str, added: str, language: str) -> None:
@@ -568,7 +359,7 @@ class LedgerView:
         for row in shown:
             row.no_wrap, row.overflow = True, "ellipsis"  # a wrapped line would start again at the left edge; ctrl+o keeps it whole
         if len(rows) > len(shown):
-            self.st.folded = True
+            self.fold()
             shown.append(Text.assemble(" " * (INDENT + 2), (f"+{len(rows) - len(shown)} lines · ctrl+o full output", DIM)))
         self.out(Group(*shown), Group(*rows))
 
@@ -622,7 +413,7 @@ class LedgerView:
         self.gap()
         self.out("\n".join(lines))
         self.out("")
-        st.last_client = path
+        st.last_client = st.last_client if self._left() else path
 
     def run_details(self, run: dict[str, Any]) -> None:
         """A past run picked in /history: when and how it ran, what it cost, where its client is."""
@@ -689,121 +480,16 @@ class LedgerView:
         self.out(f"      [{HAIRLINE}]┊[/] [{INK_SOFT}]{escape(text)}[/]")
         self.out("")
 
-    def interrupted(self) -> None:
-        self.out(f"      [{HAIRLINE}]┊[/] [{PINK}]interrupted[/] [{DIM}]· the partial capture is kept[/]")
+    def interrupted(self, kept: bool = True) -> None:
+        self.out(f"      [{HAIRLINE}]┊[/] [{PINK}]interrupted[/]" + (f" [{DIM}]· the partial capture is kept[/]" if kept else ""))
         self.out("")
 
     # the bar
 
-    def flap(self, verb: str) -> str:
-        """The verb, flipping in letter by letter like a split-flap board when the step changes."""
-        if verb != self._verb:
-            self._verb, self._verb_at = verb, time.time()
-        settled = int((time.time() - self._verb_at) / 0.035)
-        tick = int(time.time() * 30)
-        return "".join(ch if i < settled or ch == " " else FLAP[(tick + i * 7) % len(FLAP)] for i, ch in enumerate(verb))
 
-    def spinner(self) -> list[tuple[str, str]]:
-        """A tape from the site to the client with packets running along it: a website turning into an API."""
-        st = self.st
-        tint = KIND_TINT.get(st.kind, PASTEL_OTHER)
-        source, sink, clock = st.host or "the site", st.client_name or "your API", st.elapsed()
-        head = [("", "\n"), (f"fg:{INK} italic", f" {self.flap(st.verb)}"), ("", " " * max(2, 22 - len(st.verb)))]
-        track = max(8, width() - sum(len(t) for _, t in head) - len(source) - len(sink) - len(clock) - 6)
-        offset = int(time.time() * 9)
-        tape = [(f"fg:{tint} bold", "▪") if (i - offset) % 7 == 0 else (f"fg:{HAIRLINE}", "┄") for i in range(track)]
-        out = head + [(f"fg:{INK_SOFT}", source), ("", " ")] + tape + [("", " "), (f"fg:{INK_SOFT}", sink), (f"fg:{DIM}", f"   {clock}")]
-        for q in st.queue:
-            out += [("", "\n"), (f"fg:{DIM}", "   queued › "), (f"fg:{INK_SOFT}", q)]
-        return out + [("", "\n")]  # a blank row between the tape and the input
 
-    def seam(self) -> list[tuple[str, str]]:
-        """The line above the input, a fieldset legend: the mode on the left, the model on the right.
 
-        In engineer mode the run it works on follows the mode, unless another run is open.
-        """
-        st = self.st
-        left = [(f"fg:{HAIRLINE}", " ┄┄ "), (f"fg:{st.accent} italic", st.mode), ("", " ")]
-        right = [("", " "), (f"fg:{INK_SOFT}", st.live_model_label), (f"fg:{HAIRLINE}", " ┄┄")]
-        used = sum(len(t) for _, t in left) + sum(len(t) for _, t in right)
-        target = st.engineer_target
-        other_run_open = st.run_open and st.run_id is not None and st.run_id != (target[0] if target else None)
-        if st.mode == "engineer" and not other_run_open:
-            if target is None:
-                about = [(f"fg:{DIM}", "· no run with a HAR yet ")]
-            else:
-                room = width() - used - len(target[0]) - 8
-                prompt = first_words(target[1], room) if room >= 12 else ""
-                about = [(f"fg:{DIM}", f"· {target[0]} "), (f"fg:{INK_SOFT}", f"{prompt} " if prompt else "")]
-            left, used = left + about, used + sum(len(t) for _, t in about)
-        return left + [(f"fg:{HAIRLINE}", "┄" * max(1, width() - used - 1))] + right
 
-    def seam_under(self) -> list[tuple[str, str]]:
-        return [(f"fg:{HAIRLINE}", " " + "┄" * (width() - 2))]
 
-    def marker(self) -> list[tuple[str, str]]:
-        return [(f"fg:{AMBER if self.st.question else self.st.accent} bold", " › ")]
 
-    @staticmethod
-    def pill(color: str, body: list[tuple[str, str]]) -> list[tuple[str, str]]:
-        """A pastel chip with rounded half-block ends, like a small post-it."""
-        return [(f"fg:{color}", "▐")] + [(f"{style} bg:{color}", text) for style, text in body] + [(f"fg:{color}", "▌")]
 
-    def status(self) -> FormattedText:
-        st = self.st
-        level = EFFORTS.index(st.effort_label) if st.effort_label in EFFORTS else 2
-        gauge = [
-            (f"fg:{CHIP_INK}", " "),
-            (f"fg:{PINK} bold", "▰" * (level + 1)),
-            (f"fg:{GAUGE_EMPTY}", "▱" * (len(EFFORTS) - level - 1)),
-            (f"fg:{CHIP_INK}", f" {st.effort_label} "),
-        ]
-        left: list[tuple[str, str]] = [("", "   ")]
-        if st.has_effort:
-            left += self.pill(CHIP_LAVENDER, gauge) + [(f"fg:{DIM}", " ⌃e  ")]
-        if st.cost:
-            left += self.pill(CHIP_YELLOW, [(f"fg:{CHIP_INK} bold", f" {money(st.cost)} ")]) + [("", "  ")]
-        if st.flash and time.time() < st.flash[1]:
-            hint = [(f"fg:{PASTEL_WRITE}", f"{st.flash[0]} ")]
-        elif st.scroll:
-            hint = [(f"fg:{AMBER}", "end ↓ back to the latest ")]
-        elif st.question is not None:
-            hint = [(f"fg:{AMBER}", "type your answer · esc skips ")]
-        elif st.running:
-            hint = [(f"fg:{DIM}", "esc stops · enter queues ")]
-        elif st.waiting:
-            hint = [(f"fg:{DIM}", "type a follow-up · /new starts over" + (" · ⌃o expand " if st.folded else " "))]
-        else:
-            hint = [(f"fg:{DIM}", "/ commands" + (" · ⌃o expand " if st.folded else " "))]
-        used = sum(len(t) for _, t in left) + sum(len(t) for _, t in hint)
-        run = f"· run {st.run_id} " if st.run_id else ""
-        if run and used + 1 + len(run) <= width():  # left out rather than cut off
-            hint, used = hint + [(f"fg:{DIM}", run)], used + len(run)
-        return FormattedText(left + [("", " " * max(1, width() - used))] + hint)
-
-    def menu(
-        self, rows: list[tuple[str, str, bool, bool]], title: str | None = None, limit: int = MENU_ROWS, empty: str = "no matching command"
-    ) -> FormattedText:
-        """A list under the input: (label, description, selected, current)."""
-        st = self.st
-        out: list[tuple[str, str]] = []
-        if title:
-            out += [(f"fg:{DIM} italic", f"   {title}")]
-        label_w = max((len(r[0]) for r in rows), default=0) + 3
-        selected_at = next((i for i, r in enumerate(rows) if r[2]), 0)
-        start = max(0, min(selected_at - limit // 2, len(rows) - limit))
-        hidden = max(0, len(rows) - limit)
-        rows = rows[start : start + limit]
-        for label, desc, selected, current in rows:
-            if out:
-                out += [("", "\n")]
-            if selected:
-                out += [(f"fg:{st.accent} bold", " › "), (f"fg:{INK} bold", f"{label:<{label_w}}"), (f"fg:{INK_SOFT}", desc)]
-            else:
-                out += [("", "   "), (f"fg:{INK_SOFT}", f"{label:<{label_w}}"), (f"fg:{DIM}", desc)]
-            out += [(f"fg:{st.accent}", "  ●" if current else "")]
-        if not rows:
-            out += [(f"fg:{DIM}", f"   {empty}")]
-        if hidden:
-            out += [("", "\n"), (f"fg:{DIM}", f"   {hidden} more · ↑↓")]
-        return FormattedText(out)

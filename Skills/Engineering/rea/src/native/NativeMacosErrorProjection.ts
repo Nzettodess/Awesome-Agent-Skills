@@ -8,6 +8,7 @@ import {
   type ArtifactFilePrimaryFacts,
   ArtifactResourceScope,
   ArtifactReaderFailure,
+  MachoTargetSourceVerificationFailure,
 } from "../resources/index.js";
 import { InternalInvariantError } from "../domain/internalInvariant.js";
 import { translateNativeCommandFailure } from "./NativeCommandAnalysisError.js";
@@ -29,11 +30,11 @@ import {
   NATIVE_MACOS_TOOL_CONTRACTS,
   type NativeMacOSToolName,
 } from "../contracts/native/nativeToolContracts.js";
-import {
-  isMachOFormat,
-  type BinaryTarget,
-} from "../domain/binaryTargetTypes.js";
-import type { EvidenceLocation } from "../domain/evidence.js";
+import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
+import type {
+  EvidenceLocation,
+  EvidenceSubjectTarget,
+} from "../domain/evidence.js";
 import {
   AnalysisOutputError,
   AnalysisTargetFailureError,
@@ -50,20 +51,16 @@ import {
 } from "../domain/jsonValue.js";
 import {
   projectPlistValue,
-  nonFiniteRealLimitation,
-  negativeZeroRealLimitation,
-  unknownDateLimitation,
-  unknownScalarLimitation,
+  projectedScalarLimitations,
 } from "../domain/apple/plistValue.js";
 import { createPlistNumberProjection } from "../domain/apple/plistNumbers.js";
 import { parseXmlPropertyList } from "../domain/propertyListKeys.js";
 import { plistDuplicateKeyLimitations } from "../domain/apple/plistDuplicateKeys.js";
-import { machoKnownCodeSignSelector } from "../domain/apple/machoArchitectureSelection.js";
 import {
   inspectPlistSchema,
   type NativeCommandInvocation,
 } from "../domain/native/nativeInspection.js";
-import type { Result } from "../domain/result.js";
+import { err, ok, type Result } from "../domain/result.js";
 import {
   NativeCommandFailure,
   failureCapture,
@@ -75,13 +72,16 @@ import { ParseFailureError } from "../domain/parseFailure.js";
 import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
 import { analysisErrorWithCancellation } from "../domain/analysisErrorCancellation.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
-import { NativeMachoSourceVerificationFailure } from "./NativeMachoSource.js";
 import {
   isParseLimit,
   parseFailureAnalysisError,
   parseLimitConstraint,
 } from "../domain/parseFailureAnalysisError.js";
 import type { ResolvedAppBundleResourceRoot } from "../domain/apple/bundleResourceRoot.js";
+import {
+  projectCarPlayEntitlements,
+  type CarPlayEntitlements,
+} from "../domain/apple/carPlay.js";
 
 export const nativeCommandCleanupFailure = (
   failures: readonly NativeCommandCleanupFailure[],
@@ -110,7 +110,6 @@ export const nativeCommandCleanupFailure = (
     : failure.bindCleanupDependencies(markers);
 };
 
-/** Each file workflow retains its own exact resource set through client close. */
 export const closeNativeFileScope = async (
   scope: ArtifactResourceScope,
   resource: string,
@@ -134,10 +133,6 @@ export const closeNativeFileScope = async (
   }
 };
 
-/**
- * Project a producer failure. A broken internal assumption is a REA defect, not
- * native output, so it is rethrown rather than reported as output parsing.
- */
 export const nativeOutputFailure = (
   operation: AnalysisOperation,
   cause: unknown,
@@ -173,11 +168,11 @@ const nativeMachoSourcePrimary = (
   const formatFailure = parseFailureAnalysisError(operation, path, cause);
   if (formatFailure !== undefined) return formatFailure;
   const completed =
-    cause instanceof NativeMachoSourceVerificationFailure
+    cause instanceof MachoTargetSourceVerificationFailure
       ? cause.completed
       : undefined;
   const failed =
-    cause instanceof NativeMachoSourceVerificationFailure &&
+    cause instanceof MachoTargetSourceVerificationFailure &&
     cause.outcome.kind === "failed"
       ? nativeMachoSourcePrimary(
           artifactFilePrimaryFacts(cause.outcome.cause),
@@ -235,8 +230,6 @@ const nativeMachoCompletion = (
   operation: "inspect_macho" | "list_architectures",
 ) => {
   const completion = artifactFileCompletion(cause);
-  // The file operation only completes after the producer result has passed
-  // the final identity check. Both Mach-O command workflows own their callbacks.
   const outcome = completion?.value as
     | Result<NativeObservation, AnalysisError>
     | undefined;
@@ -279,7 +272,6 @@ const nativeMachoCompletion = (
   return { observation, completedFailure, completionCancellation };
 };
 
-/** Every native reclassification retains the command and independent file owners. */
 export const nativeFailureWithCommandCleanup = (
   primary: AnalysisError,
   producer: AnalysisError,
@@ -301,12 +293,11 @@ export const nativeFailureWithCommandCleanup = (
       ]);
 };
 
-/** The exact callback error remains an owner even if verification reclassifies it. */
 const nativeMachoProducerFailure = (
   cause: unknown,
 ): AnalysisError | undefined => {
   if (cause instanceof AnalysisError) return cause;
-  if (!(cause instanceof NativeMachoSourceVerificationFailure))
+  if (!(cause instanceof MachoTargetSourceVerificationFailure))
     return undefined;
   return cause.outcome.kind === "failed"
     ? nativeMachoProducerFailure(cause.outcome.cause)
@@ -324,8 +315,6 @@ export const nativeMachoSourceFailure = (
   const source = artifactFilePrimaryFacts(cause);
   const producerFailure =
     completedFailure ?? nativeMachoProducerFailure(source.cause);
-  // Classification and ownership are independent: neither a changed source nor
-  // a released descriptor settles the command's retained cleanup capability.
   const retainOwnedCleanup = (
     selected: AnalysisError,
     descriptorCleanup?: AnalysisError,
@@ -389,8 +378,6 @@ export const nativeMachoSourceFailure = (
           : {}),
       },
     );
-    // Do not embed the potentially large observation in the projected
-    // cancellation diagnostics as well as the cleanup error's observation.
     if (observation !== undefined)
       completionCancellation?.retainPartialObservation(observation);
     bindArtifactFileCleanup(cause, failure);
@@ -410,6 +397,7 @@ export interface NativeObservation {
   readonly result: JsonValue;
   readonly limitations: readonly string[];
   readonly locations: readonly EvidenceLocation[];
+  readonly subject?: EvidenceSubjectTarget;
 }
 
 export const isNativeOperation = (
@@ -428,18 +416,11 @@ const translateCodeSignExitFailure = (
       "nonzero-exit",
       capture.exitCode,
       undefined,
-      // Accepted output stays complete until the provider decides it failed.
       failureCapture(capture, false),
     ),
     resources,
   );
 
-/**
- * Accept only codesign's exact unsigned diagnostic for the bound snapshot,
- * optionally preceded by its verified Executable path echo.
- * The operand is framed byte-for-byte so caller-controlled path text cannot
- * supply the phrase that determines signature state.
- */
 export const isNonzeroUnsignedObservation = (
   capture: NativeCommandCapture,
   snapshotPath: string,
@@ -475,60 +456,19 @@ export const canonicalPath = async (path: string): Promise<string[]> => {
   }
 };
 
-export const codeSignCaptureFailure = (
+export const codeSignObservation = (
   resources: ArtifactResourceScope,
   capture: NativeCommandCapture,
   snapshotPath: string,
   executablePaths: readonly string[],
-): AnalysisError | null =>
-  capture.exitCode === 0 ||
-  isNonzeroUnsignedObservation(capture, snapshotPath, executablePaths)
-    ? null
-    : translateCodeSignExitFailure(capture, resources);
-
-export const codeSignArchitectures = (
-  format: string | null,
-  target: BinaryTarget,
-): { architectures: string[]; unknownSlices: boolean } => {
-  // An architecture-selected codesign display describes the selected slice,
-  // not the admitted container. The target owns the container's slice list.
-  if (target.kind === "executable" && target.format === "mach-o-universal") {
-    if (target.universalSlices === undefined)
-      return { architectures: [], unknownSlices: true };
-    const slices = target.universalSlices;
-    // Each known selector names exactly one slice, so known names are unique.
-    const names = slices.map((_, index) =>
-      machoKnownCodeSignSelector(slices, index),
-    );
-    const known = names.filter((name): name is string => name !== undefined);
-    return {
-      architectures: known,
-      unknownSlices: known.length !== names.length,
-    };
-  }
-  const universal = /^Mach-O universal \(([^)\r\n]+)\)$/u.exec(
-    format ?? "",
-  )?.[1];
-  if (universal !== undefined) {
-    const architectures = universal
-      .split(/\s+/u)
-      .filter((architecture) => /^[A-Za-z][A-Za-z0-9_.]*$/u.test(architecture));
-    if (architectures.length > 0)
-      return {
-        architectures: [...new Set(architectures)],
-        unknownSlices: false,
-      };
-  }
-  if (format?.startsWith("Mach-O thin ") === true)
-    return { architectures: [], unknownSlices: false };
-  if (target.kind !== "executable" || !isMachOFormat(target.format))
-    return { architectures: [], unknownSlices: false };
-  return {
-    architectures: target.availableArchitectures.map((architecture) =>
-      architecture === "x86" ? "i386" : architecture,
-    ),
-    unknownSlices: false,
-  };
+): Result<
+  { readonly capture: NativeCommandCapture; readonly unsigned: boolean },
+  AnalysisError
+> => {
+  if (capture.exitCode === 0) return ok({ capture, unsigned: false });
+  return isNonzeroUnsignedObservation(capture, snapshotPath, executablePaths)
+    ? ok({ capture, unsigned: true })
+    : err(translateCodeSignExitFailure(capture, resources));
 };
 
 export const invocation = (
@@ -565,6 +505,7 @@ export const nativePlistObservation = (input: {
     format,
     value: parsed.value,
     bundle: parsed.bundle,
+    carplay: parsed.carplay,
     source_path: path,
     source_sha256: sourceSha256,
     ...(resourceRoot === undefined
@@ -585,6 +526,7 @@ export const nativePlistObservation = (input: {
     result: ownedJsonValueSchema.parse(result),
     limitations: parsed.limitations,
     locations: [{ kind: "artifact-path", path }],
+    subject: { path, sha256: sourceSha256, format: "plist" },
   };
 };
 
@@ -592,39 +534,38 @@ export const parseEntitlements = (
   output: string,
 ): {
   readonly value: JsonValue;
+  readonly carplay: CarPlayEntitlements;
   readonly limitations: readonly string[];
 } => {
   const start = output.indexOf("<?xml");
   const end = output.lastIndexOf("</plist>");
-  if (start < 0 || end < start) return { value: null, limitations: [] };
+  if (start < 0 || end < start)
+    return {
+      value: null,
+      carplay: projectCarPlayEntitlements(null),
+      limitations: [],
+    };
   const decoded = parseXmlPropertyList(
     output.slice(start, end + "</plist>".length),
   );
-  const projected = projectPlistValue(decoded.value);
+  const wrappedScalars = new WeakSet<object>();
+  const projected = projectPlistValue(decoded.value, (scalar) =>
+    wrappedScalars.add(scalar),
+  );
+  const carplay = projectCarPlayEntitlements(projected.value, wrappedScalars);
   const numbers = createPlistNumberProjection(decoded.numberLiterals);
   const value = numbers.project(projected.value);
   return {
     value,
+    carplay,
     limitations: [
       ...numbers.limitations(),
       ...plistDuplicateKeyLimitations(decoded.duplicateKeys),
-      ...(projected.nonFiniteRealCount === 0
-        ? []
-        : [nonFiniteRealLimitation(projected.nonFiniteRealCount)]),
-      ...(projected.negativeZeroRealCount === 0
-        ? []
-        : [negativeZeroRealLimitation(projected.negativeZeroRealCount)]),
-      ...(projected.unknownDateCount === 0
-        ? []
-        : [unknownDateLimitation(projected.unknownDateCount)]),
-      ...(projected.unknownScalarCount === 0
-        ? []
-        : [unknownScalarLimitation(projected.unknownScalarCount)]),
+      ...projectedScalarLimitations(projected),
     ],
   };
 };
 
-/** Native admission failures preserve the selected/default source and physical command output. */
 export const nativePlistDecodeFailure = (
   selection: NativePlistSelection,
   command: NativeCommandCapture,
@@ -648,11 +589,6 @@ export const nativePlistDecodeFailure = (
   );
 };
 
-/**
- * The reason REA's XML reader refused a plist's syntax. CoreFoundation accepts
- * some documents that strict XML rejects (#12234), so plutil decides those.
- * Plist structure errors and refused document types are not syntax refusals.
- */
 export const xmlSyntaxRefusal = (error: unknown): string | undefined => {
   const cause = error instanceof AnalysisOutputError ? error.cause : undefined;
   return cause instanceof ParseFailureError &&

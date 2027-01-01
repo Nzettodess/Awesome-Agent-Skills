@@ -37,18 +37,19 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
 import {
   atomicWriteFileSync,
+  ConfigNotEditableError,
   getMcpServerConfig,
-  jsonDeepEqual,
-  readJsonFile,
+  writeWithFileTracking,
   stripMarkedSections,
-  writeJsonFile,
 } from './shared';
+import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -96,8 +97,7 @@ class CursorTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(mcpPath, true);
     // "Installed" heuristic: does ~/.cursor exist (global) or has the
     // user opted into a project-local cursor config dir?
     const installed = loc === 'global'
@@ -106,47 +106,41 @@ class CursorTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: mcpPath };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry(loc));
 
-    files.push(writeMcpEntry(loc));
+      // We no longer write `.cursor/rules/codegraph.mdc` — the codegraph
+      // usage guidance ships in the MCP server's `initialize` response,
+      // the single source of truth (issue #529). Strip a rules file a
+      // previous install created so an upgrade self-heals.
+      if (loc === 'local') {
+        const rulesCleanup = removeRulesEntry(rulesPath(), 'install');
+        if (rulesCleanup.action === 'removed') files.push(rulesCleanup);
+      }
 
-    // We no longer write `.cursor/rules/codegraph.mdc` — the codegraph
-    // usage guidance ships in the MCP server's `initialize` response,
-    // the single source of truth (issue #529). Strip a rules file a
-    // previous install created so an upgrade self-heals.
-    if (loc === 'local') {
-      const rulesCleanup = removeRulesEntry();
-      if (rulesCleanup.action === 'removed') files.push(rulesCleanup);
-    }
-
-    return {
-      files,
-      notes: ['Restart Cursor for MCP changes to take effect.'],
-    };
+      return ['Restart Cursor for MCP changes to take effect.'];
+    });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      const mcpPath = mcpJsonPath(loc);
+      files.push(removeStrictCodegraphServer(mcpPath));
 
-    const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    if (config.mcpServers?.codegraph) {
-      delete config.mcpServers.codegraph;
-      if (Object.keys(config.mcpServers).length === 0) {
-        delete config.mcpServers;
+      if (loc === 'local') {
+        const file = rulesPath();
+        try {
+          files.push(removeRulesEntry(file, 'uninstall'));
+        } catch (err) {
+          if (!(err instanceof ConfigNotEditableError)) throw err;
+          files.push({ path: file, action: 'kept' });
+          return [err.message];
+        }
       }
-      writeJsonFile(mcpPath, config);
-      files.push({ path: mcpPath, action: 'removed' });
-    } else {
-      files.push({ path: mcpPath, action: 'not-found' });
-    }
 
-    if (loc === 'local') {
-      files.push(removeRulesEntry());
-    }
-
-    return { files };
+      return undefined;
+    });
   }
 
   printConfig(loc: Location): string {
@@ -177,18 +171,9 @@ function buildCursorMcpConfig(loc: Location): { type: string; command: string; a
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFile(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = buildCursorMcpConfig(loc);
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const action: 'created' | 'updated' = before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  const base = getMcpServerConfig();
+  return upsertStrictCodegraphServer(file, buildCursorMcpConfig(loc), (current) =>
+    (!Object.hasOwn(current, 'command') || current.command === base.command) ? { args: base.args } : {});
 }
 
 /**
@@ -206,8 +191,7 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
  * remains, delete the whole file. Only when the user has added their
  * own content outside our markers do we keep the file (minus our block).
  */
-function removeRulesEntry(): WriteResult['files'][number] {
-  const file = rulesPath();
+function removeRulesEntry(file: string, operation: 'install' | 'uninstall'): WriteResult['files'][number] {
   if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
 
   let content: string;
@@ -225,23 +209,39 @@ function removeRulesEntry(): WriteResult['files'][number] {
   const remainder = stripMarkedSections(content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
   if (remainder !== null) {
     const rest = remainder.trim();
-    if (rest === '' || rest === ourFrontmatter) {
-      try { fs.unlinkSync(file); } catch { /* ignore */ }
-    } else {
-      atomicWriteFileSync(file, remainder);
-    }
+    if (rest === '' || rest === ourFrontmatter) return unlinkRulesFile(file, operation);
+    atomicWriteFileSync(file, remainder);
     return { path: file, action: 'removed' };
   }
 
   // No block, but the file is still our pristine frontmatter-only file
   // — it's ours, so remove it.
   if (content.trim() === ourFrontmatter) {
-    try { fs.unlinkSync(file); } catch { /* ignore */ }
-    return { path: file, action: 'removed' };
+    return unlinkRulesFile(file, operation);
   }
 
   // Foreign content we don't recognize — leave it alone.
   return { path: file, action: 'not-found' };
+}
+
+function unlinkRulesFile(file: string, operation: 'install' | 'uninstall'): WriteResult['files'][number] {
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === 'ENOENT') return { path: file, action: 'not-found' };
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'EBUSY') throw err;
+
+    const failure = new ConfigNotEditableError(
+      `Could not remove the legacy Cursor rules file ${file} (${err.message}). ` +
+      `Make sure the file can be deleted, then run \`codegraph ${operation} --location local --target cursor\` again.`,
+    );
+    failure.cause = err;
+    if (operation === 'install') failure.legacyCleanupIncomplete = true;
+    throw failure;
+  }
+  return { path: file, action: 'removed' };
 }
 
 export const cursorTarget: AgentTarget = new CursorTarget();

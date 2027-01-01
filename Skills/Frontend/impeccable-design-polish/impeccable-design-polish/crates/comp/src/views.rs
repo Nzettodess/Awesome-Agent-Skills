@@ -2,12 +2,13 @@
 //! `impeccable shot --view <name> [--sheet]`.
 //!
 //! Pure over RGBA8 [`Image`]s and reuses [`crate::metrics`] (`to_gray`,
-//! `blur_gray`, `dominant_colors`) plus [`crate::raster`] so every pixel view
+//! `blur_gray`) plus [`crate::raster`] so every pixel view
 //! is deterministic, fast, and unit-testable without a browser.
 
 use crate::jsnum::u8w;
 use crate::metrics::{self, Gray};
 use crate::raster::{self, Image};
+use crate::standout;
 
 fn gray_to_rgba(g: &Gray) -> Image {
     let mut out = Image::new(g.width, g.height);
@@ -133,17 +134,6 @@ pub fn mirror(img: &Image) -> Image {
     out
 }
 
-fn parse_hex_luma(hex: &str) -> Option<f64> {
-    let h = hex.strip_prefix('#')?;
-    if h.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f64;
-    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f64;
-    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f64;
-    Some(0.2126 * r + 0.7152 * g + 0.0722 * b)
-}
-
 fn heat_color(t: f64) -> [f64; 3] {
     let stops: [(f64, [f64; 3]); 5] = [
         (0.00, [18.0, 24.0, 38.0]),
@@ -168,79 +158,50 @@ fn heat_color(t: f64) -> [f64; 3] {
     stops[4].1
 }
 
-/// Visual-weight heat map with centre-of-mass crosshair and geometric center
-/// reference axes. Works on both light and dark grounds by measuring value
-/// contrast from the page's dominant background luminance, plus chroma
-/// (saturation) and local edge energy.
+/// [`weight_scores`]: one score per `cell` x `cell` pixels, row by row, the last
+/// column and row over what is left of the picture.
+pub struct Scores {
+    pub cell: usize,
+    pub cols: usize,
+    pub rows: usize,
+    /// 0 (blends in) to 255 (stands out).
+    pub data: Vec<u8>,
+}
+
+/// The numbers [`weight`] colors ([`standout::field`]), averaged over a grid and with nothing drawn: a surface scores
+/// nothing, and a thing on it scores by how far its color is from that surface.
+pub fn weight_scores(img: &Image, cell: usize) -> Scores {
+    let cell = cell.max(1);
+    let (w, h) = (img.width, img.height);
+    let (cols, rows) = (w.div_ceil(cell), h.div_ceil(cell));
+    let mut data = vec![0u8; cols * rows];
+    if data.is_empty() {
+        return Scores { cell, cols, rows, data };
+    }
+    let field = standout::field(img);
+    for (k, score) in data.iter_mut().enumerate() {
+        let (x0, y0) = (k % cols * cell, k / cols * cell);
+        let (x1, y1) = ((x0 + cell).min(w), (y0 + cell).min(h));
+        let sum: f64 = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| field.at(x, y) as f64).sum();
+        *score = (sum / ((x1 - x0) * (y1 - y0)) as f64 * 255.0).round() as u8;
+    }
+    Scores { cell, cols, rows, data }
+}
+
+/// Visual-weight heat map ([`standout::field`]) with centre-of-mass crosshair and
+/// geometric center reference axes.
 pub fn weight(img: &Image) -> Image {
     let w = img.width;
     let h = img.height;
     if w == 0 || h == 0 {
         return img.clone();
     }
-    let g = metrics::to_gray(img);
-    let bg_luma = metrics::dominant_colors(img, 4, 4)
-        .first()
-        .and_then(|c| parse_hex_luma(&c.hex))
-        .unwrap_or(255.0);
-
-    let n = w * h;
-    let mut raw = vec![0f32; n];
-    let mut sum_w = 0f64;
-    let mut sum_x = 0f64;
-    let mut sum_y = 0f64;
-
-    for y in 0..h {
-        let row = y * w;
-        let ym1 = y.saturating_sub(1) * w;
-        let yp1 = (y + 1).min(h - 1) * w;
-        for x in 0..w {
-            let idx = row + x;
-            let p = idx * 4;
-            let a = img.data[p + 3] as f64 / 255.0;
-            let r = img.data[p] as f64 * a + 255.0 * (1.0 - a);
-            let gg = img.data[p + 1] as f64 * a + 255.0 * (1.0 - a);
-            let b = img.data[p + 2] as f64 * a + 255.0 * (1.0 - a);
-            let dv = ((g.data[idx] as f64) - bg_luma).abs() / 255.0;
-            let sat = (r.max(gg).max(b) - r.min(gg).min(b)) / 255.0;
-            let xm1 = x.saturating_sub(1);
-            let xp1 = (x + 1).min(w - 1);
-            let gx = (g.data[row + xp1] as f64 - g.data[row + xm1] as f64).abs();
-            let gy = (g.data[yp1 + x] as f64 - g.data[ym1 + x] as f64).abs();
-            let edge = ((gx + gy) / 255.0).min(1.0);
-            let wt = (0.50 * dv + 0.35 * sat + 0.15 * edge + 0.25 * dv * sat).min(1.0);
-            raw[idx] = wt as f32;
-            sum_w += wt;
-            sum_x += (x as f64 + 0.5) * wt;
-            sum_y += (y as f64 + 0.5) * wt;
-        }
-    }
-
-    let (cx, cy) = if sum_w > 1e-6 {
-        (sum_x / sum_w, sum_y / sum_w)
-    } else {
-        (w as f64 / 2.0, h as f64 / 2.0)
-    };
-
-    let blur_r = ((w as f64 * 0.014).round() as i64).clamp(3, 22);
-    let smooth = metrics::blur_gray(
-        &metrics::blur_gray(&Gray { width: w, height: h, data: raw }, blur_r),
-        blur_r,
-    );
-
-    // 99th-percentile ceiling (floored at 0.30 so sparse pages don't blow up noise).
-    let mut sample: Vec<f32> = smooth.data.iter().step_by(7).copied().collect();
-    sample.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p99 = sample
-        .get((sample.len() * 99) / 100)
-        .copied()
-        .unwrap_or(0.5) as f64;
-    let ceil = p99.max(0.30);
+    let field = standout::field(img);
+    let (g, (cx, cy)) = (metrics::to_gray(img), field.center);
 
     let mut out = Image::new(w, h);
-    for i in 0..n {
-        let t = (smooth.data[i] as f64 / ceil).clamp(0.0, 1.0);
-        let hc = heat_color(t);
+    for i in 0..w * h {
+        let hc = heat_color(field.at(i % w, i / w) as f64);
         // Subtle 18% grayscale page ghost so the viewer can see which element sits under each mass.
         let lum = g.data[i] as f64;
         let ghost = 0.18;
@@ -718,6 +679,23 @@ mod tests {
         let w2 = weight(&s);
         assert_eq!((w1.width, w1.height), (s.width, s.height));
         assert_eq!(w1.data, w2.data);
+    }
+
+    /// Every pixel is its score's color over the 18% page ghost, but for the lines, crosshair and label drawn on top.
+    #[test]
+    fn weight_scores_are_the_numbers_weight_colors() {
+        let mut img = raster::create_image(640, 400, [250, 250, 250, 255]);
+        raster::fill_rect(&mut img, 40.0, 40.0, 160.0, 48.0, [20.0, 40.0, 210.0, 255.0]);
+        raster::fill_rect(&mut img, 360.0, 220.0, 200.0, 90.0, [130.0, 160.0, 130.0, 255.0]);
+        let (picture, scores, g) = (weight(&img), weight_scores(&img, 1), metrics::to_gray(&img));
+        let off = (0..640 * 400)
+            .filter(|&i| {
+                let color = heat_color(scores.data[i] as f64 / 255.0);
+                (0..3).any(|c| (color[c] * 0.82 + g.data[i] as f64 * 0.18 - picture.data[i * 4 + c] as f64).abs() > 3.0)
+            })
+            .count();
+        assert!(off < 640 * 400 / 25, "{off} pixels differ");
+        assert!(scores.data.contains(&255) && scores.data.iter().any(|&s| s < 20));
     }
 
     #[test]

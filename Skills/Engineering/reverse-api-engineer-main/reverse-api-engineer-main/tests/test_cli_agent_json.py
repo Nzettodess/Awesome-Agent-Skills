@@ -2,20 +2,18 @@
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
 
-from reverse_api.cli import (
-    AGENT_JSON_SCHEMA_VERSION,
-    _build_agent_payload,
-    agent,
-    list_runs,
-    main,
-    show_run,
-)
-from reverse_api.session import SessionManager
+from reverse_api.cli import main
+from reverse_api.cli.agent import agent
+from reverse_api.cli.commands import list_runs, show_run
+from reverse_api.output.payload import AGENT_JSON_SCHEMA_VERSION, ERROR_KINDS, _build_agent_payload, _build_engineer_payload
+from reverse_api.runs.session import SessionManager
+from tests.fake_venv import ready_venv
 
 EXPECTED_PAYLOAD_KEYS = {
     "schema_version",
@@ -26,6 +24,9 @@ EXPECTED_PAYLOAD_KEYS = {
     "mode",
     "har_path",
     "script_path",
+    "report",
+    "browser",
+    "warnings",
     "usage",
     "error",
     "error_kind",
@@ -88,6 +89,20 @@ class TestBuildAgentPayload:
         assert payload["status"] == "error"
         assert payload["error_kind"] == "engine_failure"
         assert "without writing a client" in payload["error"]
+
+    def test_unwritten_client_says_why(self, tmp_path):
+        result = {"run_id": "abc123", "script_path": str(tmp_path / "api_client.py"), "report": {"reason": "the site never answered"}}
+        assert _build_agent_payload(result, prompt="x", url=None)["error"].endswith("api_client.py: the site never answered")
+
+    @pytest.mark.parametrize("reason", ["A login is required.", "DNS lookup failed.", "Cookie: sid=short1 was refused"])
+    def test_the_reason_neither_chooses_the_error_kind_nor_quotes_a_cookie(self, tmp_path, reason):
+        result = {"run_id": "abc123", "script_path": str(tmp_path / "api_client.py"), "report": {"reason": reason}}
+        for payload in (
+            _build_agent_payload(result, prompt="x", url=None),
+            _build_engineer_payload(result, run_id="abc123", prompt="x", fresh=False),
+        ):
+            assert payload["error_kind"] == "engine_failure" and "short1" not in payload["error"]
+
     def test_no_run_id_is_error(self):
         payload = _build_agent_payload({}, prompt="x", url=None)
         assert payload["status"] == "error"
@@ -124,7 +139,7 @@ class TestBuildAgentPayload:
         run_har_dir.mkdir(parents=True)
         (run_har_dir / "recording.har").write_text("{}")
 
-        with patch("reverse_api.cli.get_har_dir") as gethar:
+        with patch("reverse_api.output.payload.get_har_dir") as gethar:
             gethar.side_effect = lambda rid, odir: tmp_path / "har" / rid
             payload = _build_agent_payload(
                 {"run_id": run_id, "mode": "auto"},
@@ -135,6 +150,15 @@ class TestBuildAgentPayload:
 
         gethar.assert_called_with(run_id, str(tmp_path))
         assert payload["har_path"] == str(run_har_dir / "recording.har")
+
+
+@pytest.mark.parametrize("command", ["agent", "engineer"])
+def test_the_help_schema_lists_every_error_kind(command):
+    lines = CliRunner().invoke(main, [command, "--help"]).output.splitlines()
+    start = next(i for i, line in enumerate(lines) if '"error_kind":' in line)
+    end = next(i for i in range(start, len(lines)) if "null" in lines[i])
+    schema = " ".join(lines[start : end + 1])
+    assert [kind for kind in ERROR_KINDS if f'"{kind}"' not in schema] == []
 
 
 class TestAgentCommandJson:
@@ -173,7 +197,7 @@ class TestAgentCommandJson:
             "script_path": None,
             "usage": {"total_cost": 0.0},
         }
-        with patch("reverse_api.cli.run_agent_capture", return_value=fake_result):
+        with patch("reverse_api.cli.runs.run_agent_capture", return_value=fake_result):
             result = runner.invoke(agent, ["--json", "-p", "capture the X api"])
         assert result.exit_code == 0, result.output
         payload = json.loads(result.stdout.strip().splitlines()[-1])
@@ -183,7 +207,7 @@ class TestAgentCommandJson:
 
     def test_json_emits_error_payload_on_exception(self):
         runner = CliRunner()
-        with patch("reverse_api.cli.run_agent_capture", side_effect=RuntimeError("boom")):
+        with patch("reverse_api.cli.runs.run_agent_capture", side_effect=RuntimeError("boom")):
             result = runner.invoke(agent, ["--json", "-p", "x"])
         assert result.exit_code == 1
         payload = json.loads(result.stdout.strip().splitlines()[-1])
@@ -197,7 +221,7 @@ class TestListJsonEmpty:
     def test_empty_history_emits_empty_array(self, tmp_path):
         runner = CliRunner()
         # Repoint session_manager.history to empty list for the test
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.history = []
             result = runner.invoke(list_runs, ["--json"])
         assert result.exit_code == 0
@@ -209,7 +233,7 @@ class TestShowJsonNotFound:
 
     def test_unknown_run_id_emits_error(self):
         runner = CliRunner()
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.get_run.return_value = None
             sm.history = []
             result = runner.invoke(show_run, ["doesnotexist", "--json"])
@@ -240,7 +264,7 @@ class TestListAndShowCost:
         monkeypatch.chdir(tmp_path)
         run = {"run_id": "r1", "prompt": "jobs", "mode": "agent", "usage": usage}
         runner = CliRunner()
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.history = [run]
             sm.get_run.return_value = run
             listed = runner.invoke(list_runs, ["--json"])
@@ -253,7 +277,7 @@ class TestListAndShowCost:
         monkeypatch.chdir(tmp_path)
         run = {"run_id": "r1", "prompt": "jobs", "mode": "chrome-mcp", "sdk": None, "usage": {}, "sdk_session": {"id": "t", "sdk": "codex"}}
         runner = CliRunner()
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.history = [run]
             sm.get_run.return_value = run
             listed = runner.invoke(list_runs, ["--json"])
@@ -264,7 +288,7 @@ class TestListAndShowCost:
         monkeypatch.chdir(tmp_path)
         run = {"run_id": "r1", "prompt": "jobs", "mode": "agent", "usage": {"estimated_cost_usd": 0.42}}
         runner = CliRunner()
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.history = [run]
             sm.get_run.return_value = run
             listed = runner.invoke(list_runs, ["--full"])
@@ -283,10 +307,91 @@ class TestListAndShowCost:
     def test_show_reads_each_sdks_cache_counts(self, tmp_path, monkeypatch, usage):
         monkeypatch.chdir(tmp_path)
         run = {"run_id": "r1", "prompt": "jobs", "mode": "agent", "usage": {"input_tokens": 10, **usage}}
-        with patch("reverse_api.cli.session_manager") as sm:
+        with patch("reverse_api.runs.context.session_manager") as sm:
             sm.get_run.return_value = run
             shown = json.loads(CliRunner().invoke(show_run, ["r1", "--json"]).stdout)
         assert (shown["input_tokens"], shown["cache_creation_input_tokens"], shown["cache_read_input_tokens"]) == (10, 50, 100)
+
+
+class TestListAndShowMalformedFields:
+    """A history entry with a field of the wrong JSON type still lists and shows, as if that field were absent."""
+
+    def test_list_and_show_do_not_crash(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        run = {
+            "run_id": "r1",
+            "prompt": 42,
+            "model": ["claude"],
+            "mode": "agent",
+            "timestamp": 5,
+            "usage": "oops",
+            "paths": ["scripts"],
+            "sdk_session": "none",
+        }
+        runner = CliRunner()
+        with patch("reverse_api.runs.context.session_manager") as sm:
+            sm.history = [run]
+            sm.get_run.return_value = run
+            listed_json = runner.invoke(list_runs, ["--json"])
+            listed = runner.invoke(list_runs, ["--full"])
+            shown_json = runner.invoke(show_run, ["r1", "--json"])
+            shown = runner.invoke(show_run, ["r1"])
+            filtered = runner.invoke(list_runs, ["--search", "jobs"])
+        assert listed_json.exit_code == 0, listed_json.output
+        entry = json.loads(listed_json.stdout)[0]
+        assert (entry["prompt"], entry["model"], entry["cost"], entry["sdk"]) == ("", "", None, "")
+        assert listed.exit_code == 0, listed.output
+        assert shown_json.exit_code == 0, shown_json.output
+        assert json.loads(shown_json.stdout)["status"] == "ok"
+        assert shown.exit_code == 0, shown.output
+        assert filtered.exit_code == 0, filtered.output
+
+    def test_list_and_show_ignore_non_text_paths(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        run = {"run_id": "r2", "prompt": "jobs", "paths": {"script_path": 42, "har_dir": ["har"]}}
+        runner = CliRunner()
+        with patch("reverse_api.runs.context.session_manager") as sm:
+            sm.history = [run]
+            sm.get_run.return_value = run
+            listed_json = runner.invoke(list_runs, ["--json"])
+            shown_json = runner.invoke(show_run, ["r2", "--json"])
+        assert listed_json.exit_code == 0, listed_json.output
+        assert json.loads(listed_json.stdout)[0]["run_id"] == "r2"
+        assert shown_json.exit_code == 0, shown_json.output
+        assert json.loads(shown_json.stdout)["status"] == "ok"
+
+
+class TestListLocalCopies:
+    """`list --json` names the ./scripts folder that holds a copy of each run's scripts."""
+
+    def test_each_run_finds_its_copy_and_each_folder_is_read_once(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        base = tmp_path / "out"
+        runs = []
+        for i in range(3):
+            for folder in (base / "scripts" / f"r{i}", tmp_path / "scripts" / f"copy_{i}"):
+                folder.mkdir(parents=True)
+                for name in (f"client_{i}.py", "README.md"):
+                    (folder / name).write_text("")
+            runs.append({"run_id": f"r{i}", "prompt": "jobs", "mode": "agent"})
+        reads = []
+        real_iterdir = Path.iterdir
+
+        def iterdir(self):
+            if self.name.startswith("copy_"):
+                reads.append(self.name)
+            return real_iterdir(self)
+
+        with (
+            patch("reverse_api.runs.context.session_manager") as sm,
+            patch("reverse_api.runs.context.config_manager") as cm,
+            patch.object(Path, "iterdir", iterdir),
+        ):
+            sm.history = runs
+            cm.get.side_effect = lambda key, default=None: str(base) if key == "output_dir" else default
+            listed = json.loads(CliRunner().invoke(list_runs, ["--json"]).stdout)
+        assert [r["local_path"] for r in listed] == ["./scripts/copy_0/", "./scripts/copy_1/", "./scripts/copy_2/"]
+        assert sorted(reads) == ["copy_0", "copy_1", "copy_2"]
 
 
 # ---------------------------------------------------------------------------
@@ -311,9 +416,10 @@ def multi_script_env(tmp_path):
     (scripts_dir / "example_usage.py").write_text("print('example')")
 
     patches = [
-        patch("reverse_api.cli.session_manager", sm),
-        patch("reverse_api.cli.config_manager", MagicMock(get=MagicMock(return_value=None))),
-        patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path),
+        patch("reverse_api.runs.context.session_manager", sm),
+        patch("reverse_api.runs.context.config_manager", MagicMock(get=MagicMock(return_value=None))),
+        patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path),
+        patch("reverse_api.paths.get_base_output_dir", return_value=tmp_path),
     ]
     for p in patches:
         p.start()
@@ -420,7 +526,7 @@ class TestRunCommandNonInteractive:
 
         runner = CliRunner()
         with (
-            patch("reverse_api.cli.session_manager", sm),
+            patch("reverse_api.runs.context.session_manager", sm),
             patch("questionary.select") as mock_select,
         ):
             result = runner.invoke(main, ["run", "api", "--no-interactive"])
@@ -434,9 +540,7 @@ class TestRunCommandJson:
 
     def _precreate_venv(self, tmp_path):
         venv = tmp_path / ".venv"
-        (venv / "bin").mkdir(parents=True)
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
     def test_run_json_captures_script_output(self, multi_script_env):
         tmp_path, _ = multi_script_env
@@ -540,7 +644,7 @@ class TestRunCommandJson:
 class TestAgentJsonInterruption:
     def test_keyboard_interrupt_emits_error_payload(self):
         runner = CliRunner()
-        with patch("reverse_api.cli.run_agent_capture", side_effect=KeyboardInterrupt):
+        with patch("reverse_api.cli.runs.run_agent_capture", side_effect=KeyboardInterrupt):
             result = runner.invoke(agent, ["--json", "-p", "x"])
         assert result.exit_code == 1
         payload = json.loads(result.stdout.strip().splitlines()[-1])
@@ -562,7 +666,7 @@ class TestAgentJsonInterruption:
             "usage": {},
             "error": "interrupted",
         }
-        with patch("reverse_api.cli.run_agent_capture", return_value=captured):
+        with patch("reverse_api.cli.runs.run_agent_capture", return_value=captured):
             result = runner.invoke(agent, ["--json", "-p", "x"])
         assert result.exit_code == 1
         payload = json.loads(result.stdout.strip().splitlines()[-1])
@@ -575,7 +679,7 @@ class TestAgentJsonStdoutPurity:
     """Stdout should contain exactly one JSON line; Rich noise must go to stderr."""
 
     def test_rich_console_output_does_not_contaminate_stdout(self):
-        from reverse_api.cli import console as cli_console
+        from reverse_api.cli.runs import console as cli_console
 
         # Click 8.2+ separates stdout/stderr by default
         runner = CliRunner()
@@ -584,7 +688,7 @@ class TestAgentJsonStdoutPurity:
             cli_console.print("noisy human-readable status")
             return {"run_id": "abc", "mode": "auto", "script_path": None, "usage": {}}
 
-        with patch("reverse_api.cli.run_agent_capture", side_effect=fake_capture):
+        with patch("reverse_api.cli.runs.run_agent_capture", side_effect=fake_capture):
             result = runner.invoke(agent, ["--json", "-p", "x"])
 
         assert result.exit_code == 0
@@ -607,11 +711,12 @@ def test_provider_failure_is_not_reported_as_success(tmp_path, output_flag):
     config = ConfigManager(tmp_path / "config.json")
     config.config.update({"sdk": "claude", "agent_provider": "chrome-mcp", "real_time_sync": False})
     engine = MagicMock()
+    engine.budget_exceeded = False
     engine.analyze_and_generate = AsyncMock(return_value=None)
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
-        patch("reverse_api.auto_engineer.ClaudeAutoEngineer", return_value=engine),
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.engines.claude.agent.ClaudeAutoEngineer", return_value=engine),
     ):
         result = CliRunner().invoke(main, ["agent", "-p", "test provider failure", "--headless", "-o", str(tmp_path), output_flag])
     assert result.exit_code == 1, result.output
@@ -623,7 +728,7 @@ def test_provider_failure_is_not_reported_as_success(tmp_path, output_flag):
         assert payload["error"] == "Agent analysis produced no result."
     else:
         assert "error: Agent analysis produced no result." in result.stderr
-    engine.stop_sync.assert_called_once()
+    engine.sync.stop.assert_called_once()
 
 
 @pytest.mark.parametrize("sdk", ["claude", "cursor"])
@@ -643,34 +748,34 @@ def test_provider_interrupt_output_modes(tmp_path, monkeypatch, sdk, output_flag
     monkeypatch.setenv("CURSOR_API_KEY", "test-only")
     SessionManager(tmp_path / "history.json").add_run("older-run", "previous prompt")
     with ExitStack() as stack:
-        stack.enter_context(patch("reverse_api.cli.config_manager", config))
-        stack.enter_context(patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")))
+        stack.enter_context(patch("reverse_api.runs.context.config_manager", config))
+        stack.enter_context(patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")))
         if sdk == "claude":
-            client = stack.enter_context(patch("reverse_api.auto_engineer.ClaudeSDKClient"))
+            client = stack.enter_context(patch("reverse_api.engines.claude.engineer.ClaudeSDKClient"))
             client.return_value.__aexit__ = AsyncMock(return_value=False)
             if after_result:
                 client.return_value.__aenter__ = AsyncMock(return_value=client.return_value)
                 client.return_value.query = AsyncMock()
                 stack.enter_context(patch(
-                    "reverse_api.auto_engineer.ClaudeAutoEngineer._process_streaming_response",
+                    "reverse_api.engines.claude.agent.ClaudeAutoEngineer._process_streaming_response",
                     new=AsyncMock(return_value={"script_path": "partial.py", "usage": {}}),
                 ))
                 stack.enter_context(patch(
-                    "reverse_api.auto_engineer.ClaudeAutoEngineer._prompt_follow_up",
+                    "reverse_api.engines.claude.agent.ClaudeAutoEngineer._prompt_follow_up",
                     new=AsyncMock(side_effect=interrupt_type),
                 ))
             else:
                 client.return_value.__aenter__ = AsyncMock(side_effect=interrupt_type)
         else:
-            stack.enter_context(patch("reverse_api.cursor_engineer._ensure_cursor_bridge_deps", return_value=None))
+            stack.enter_context(patch("reverse_api.engines.cursor.engineer.ensure_cursor_bridge_deps", return_value=None))
             if after_result:
-                stack.enter_context(patch("reverse_api.cursor_engineer.CursorAutoEngineer._one_turn", new=AsyncMock(return_value={})))
+                stack.enter_context(patch("reverse_api.engines.cursor.agent.CursorAutoEngineer._one_turn", new=AsyncMock(return_value={})))
                 stack.enter_context(patch(
-                    "reverse_api.cursor_engineer.CursorAutoEngineer._prompt_follow_up",
+                    "reverse_api.engines.cursor.agent.CursorAutoEngineer._prompt_follow_up",
                     new=AsyncMock(side_effect=interrupt_type),
                 ))
             else:
-                stack.enter_context(patch("reverse_api.cursor_engineer.CursorAutoEngineer._one_turn", new=AsyncMock(side_effect=interrupt_type)))
+                stack.enter_context(patch("reverse_api.engines.cursor.agent.CursorAutoEngineer._one_turn", new=AsyncMock(side_effect=interrupt_type)))
         args = ["agent", "-p", "test interruption", "--headless", "-o", str(tmp_path)]
         if output_flag:
             args.append(output_flag)
@@ -715,11 +820,11 @@ def test_empty_provider_exception_is_failure(tmp_path, monkeypatch, error_type, 
     config = ConfigManager(tmp_path / "config.json")
     config.config.update({"sdk": "claude", "agent_provider": "chrome-mcp", "real_time_sync": False})
     engine = MagicMock()
-    engine.start_sync.side_effect = error_type()
+    engine.sync.start.side_effect = error_type()
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
-        patch("reverse_api.auto_engineer.ClaudeAutoEngineer", return_value=engine),
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.engines.claude.agent.ClaudeAutoEngineer", return_value=engine),
     ):
         args = ["agent", "-p", "test empty failure", "--headless", "-o", str(tmp_path)]
         if output_flag:
@@ -747,10 +852,10 @@ def test_direct_interrupt_after_claude_result_keeps_partial_run(tmp_path, output
     config = ConfigManager(tmp_path / "config.json")
     config.config.update({"sdk": "claude", "agent_provider": "chrome-mcp", "real_time_sync": False})
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
-        patch("reverse_api.auto_engineer.ClaudeSDKClient") as client,
-        patch("reverse_api.auto_engineer.ClaudeAutoEngineer._process_streaming_response",
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.engines.claude.engineer.ClaudeSDKClient") as client,
+        patch("reverse_api.engines.claude.agent.ClaudeAutoEngineer._process_streaming_response",
               new=AsyncMock(return_value={"script_path": "completed.py", "usage": {"input_tokens": 7}})),
     ):
         client.return_value.__aenter__ = AsyncMock(return_value=client.return_value)
@@ -771,11 +876,11 @@ def test_direct_interrupt_after_claude_result_keeps_partial_run(tmp_path, output
 @pytest.mark.parametrize(
     "sdk,engine_path",
     [
-        ("claude", "reverse_api.auto_engineer.ClaudeAutoEngineer"),
-        ("opencode", "reverse_api.auto_engineer.OpenCodeAutoEngineer"),
-        ("copilot", "reverse_api.auto_engineer.CopilotAutoEngineer"),
-        ("cursor", "reverse_api.cursor_engineer.CursorAutoEngineer"),
-        ("codex", "reverse_api.codex_engineer.CodexAutoEngineer"),
+        ("claude", "reverse_api.engines.claude.agent.ClaudeAutoEngineer"),
+        ("opencode", "reverse_api.engines.opencode.agent.OpenCodeAutoEngineer"),
+        ("copilot", "reverse_api.engines.copilot.agent.CopilotAutoEngineer"),
+        ("cursor", "reverse_api.engines.cursor.agent.CursorAutoEngineer"),
+        ("codex", "reverse_api.engines.codex.agent.CodexAutoEngineer"),
     ],
 )
 def test_agent_url_reaches_engine(tmp_path, sdk, engine_path):
@@ -788,8 +893,8 @@ def test_agent_url_reaches_engine(tmp_path, sdk, engine_path):
     engine = MagicMock()
     engine.analyze_and_generate = AsyncMock(return_value=None)
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
         patch(engine_path, return_value=engine) as engine_cls,
     ):
         CliRunner().invoke(
@@ -812,9 +917,9 @@ def test_agent_hands_codex_its_model_effort_and_home(tmp_path, saved_model):
     engine.analyze_and_generate = AsyncMock(return_value=None)
     history = SessionManager(tmp_path / "history.json")
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", history),
-        patch("reverse_api.codex_engineer.CodexAutoEngineer", return_value=engine) as engine_cls,
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", history),
+        patch("reverse_api.engines.codex.agent.CodexAutoEngineer", return_value=engine) as engine_cls,
     ):
         CliRunner().invoke(main, ["agent", "-p", "fetch job postings", "-o", str(tmp_path), "--json"])
     kwargs = engine_cls.call_args.kwargs
@@ -832,9 +937,9 @@ def test_agent_model_flag_picks_a_codex_model_for_the_run(tmp_path):
     engine = MagicMock()
     engine.analyze_and_generate = AsyncMock(return_value=None)
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
-        patch("reverse_api.codex_engineer.CodexAutoEngineer", return_value=engine) as engine_cls,
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.engines.codex.agent.CodexAutoEngineer", return_value=engine) as engine_cls,
     ):
         done = CliRunner().invoke(main, ["agent", "-p", "fetch job postings", "-m", "gpt-6.1-sol", "-o", str(tmp_path), "--json"])
     assert "Invalid value" not in done.output
@@ -849,11 +954,12 @@ def test_agent_bare_host_url_gets_https_scheme(tmp_path):
     config = ConfigManager(tmp_path / "config.json")
     config.config.update({"sdk": "claude", "agent_provider": "auto", "real_time_sync": False})
     engine = MagicMock()
+    engine.budget_exceeded = False
     engine.analyze_and_generate = AsyncMock(return_value=None)
     with (
-        patch("reverse_api.cli.config_manager", config),
-        patch("reverse_api.cli.session_manager", SessionManager(tmp_path / "history.json")),
-        patch("reverse_api.auto_engineer.ClaudeAutoEngineer", return_value=engine) as engine_cls,
+        patch("reverse_api.runs.context.config_manager", config),
+        patch("reverse_api.runs.context.session_manager", SessionManager(tmp_path / "history.json")),
+        patch("reverse_api.engines.claude.agent.ClaudeAutoEngineer", return_value=engine) as engine_cls,
     ):
         result = CliRunner().invoke(
             main,

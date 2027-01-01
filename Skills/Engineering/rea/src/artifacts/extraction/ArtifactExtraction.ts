@@ -1,3 +1,7 @@
+import type {
+  ArtifactExtractionPartialObservation,
+  ArtifactInventoryPartialObservation,
+} from "../../domain/artifactPartialObservation.js";
 import { selectArtifactExtractionOccurrences } from "./ArtifactExtractionSelection.js";
 import type { ArtifactReaderLimits } from "../../domain/artifactReaderLimits.js";
 import {
@@ -54,32 +58,38 @@ import {
   type ArtifactNode,
   type ArtifactOccurrence,
 } from "../../domain/artifactGraph.js";
-import { unsupportedTarget } from "../../domain/analysisErrorCore.js";
+import {
+  AnalysisInputError,
+  unsupportedTarget,
+} from "../../domain/analysisErrorCore.js";
+import {
+  selectJarClassOccurrences,
+  type JarClassSelection,
+} from "../../domain/java/jarClassSelection.js";
+import { currentAnalysisRefusalSpelling } from "../../domain/analysisRefusalSpelling.js";
+import { ellipsisExcerpt, quotedExcerpt } from "../../domain/excerpt.js";
 import type { BinaryTarget } from "../../domain/binaryTargetTypes.js";
 import type { ArtifactInventorySnapshot } from "../../domain/artifactInventorySnapshot.js";
 import { scanArtifactInventoryForExtractionInScope } from "../inventory/ArtifactInventory.js";
 import type { TransferredArtifactInventorySource } from "../inventory/scanCanonical.js";
 import type { ArtifactIntegrityPolicyName } from "../../domain/artifactIntegrityPolicy.js";
 
-/** Local extraction input with the output root chosen by the adapter. */
 export interface ArtifactExtractionInput {
   readonly readerLimits?: ArtifactReaderLimits;
   readonly asarHeaderAdmission?: AsarHeaderAdmission;
-  /** Caller inputs when the target was explicitly selected as an ESP flash image. */
   readonly espFlashSelection?: EspFlashSelection | undefined;
   readonly inputPath: string;
   readonly expectedRootSha256?: string | undefined;
-  /** Selected artifact spelling; packed I/O remains on inputPath. */
   readonly selectedPath?: string | undefined;
   readonly inputFormat: BinaryTarget["format"];
   readonly outputRoot: string;
   readonly occurrenceIds?: readonly string[];
+  readonly jarClass?: JarClassSelection;
   readonly environment: Readonly<NodeJS.ProcessEnv>;
   readonly integrityPolicy: ArtifactIntegrityPolicyName;
   readonly resourceScope: ArtifactResourceScope;
 }
 
-/** Extract selected regular inventory occurrences into an exclusively owned absent root. */
 export const extractArtifact = async (
   input: ArtifactExtractionInput,
   signal?: AbortSignal,
@@ -95,17 +105,21 @@ const extractArtifactInScope = async (
   input: ArtifactExtractionInput,
   signal?: AbortSignal,
 ): Promise<ArtifactExtractionResult> => {
-  // Cancellation wins over every later refusal, including unsupported formats.
   abortIfNeeded(signal);
-  // An unusable destination is refused before the archive is read, so the
-  // refusal carries no inventory of work that never needed doing.
-  // SafeOutputTree.create still rechecks and acquires it exclusively.
+  if (input.jarClass !== undefined && input.occurrenceIds !== undefined)
+    throw new AnalysisInputError("extract_artifact", undefined, [
+      {
+        path: ["jar_class"],
+        reason: "invalid_value",
+        message: "Provide jar_class or occurrence_ids",
+      },
+    ]);
   await SafeOutputTree.checkDestination(input.outputRoot);
   const sourcePath = await resolveArtifactSourcePath(input.inputPath);
   if (input.expectedRootSha256 !== undefined)
     await assertArtifactSelectedSource(sourcePath, input.selectedPath);
   const probeFacts = await requireExtractableFormat(sourcePath, input, signal);
-  const { snapshot, transferredSource } =
+  const { snapshot, transferredSource, readFailures } =
     await scanArtifactInventoryForExtractionInScope(
       input.inputPath,
       {
@@ -134,14 +148,14 @@ const extractArtifactInScope = async (
       sourcePath,
       snapshot,
       signal,
-      activeSource,
+      { transferredSource: activeSource, readFailures },
     );
   } catch (cause: unknown) {
     if (activeSource !== undefined && cause instanceof ArtifactReaderFailure)
       cause.retainPartialObservation({
         kind: "artifact-inventory",
         inventory: snapshot,
-      });
+      } satisfies ArtifactInventoryPartialObservation);
     const attempt = await releaseTransferredArtifactSource(
       input.resourceScope,
       activeSource,
@@ -170,14 +184,17 @@ const releaseTransferredArtifactSource = async (
   return resourceScope.release(transferredSource.owner);
 };
 
-/** Materialize a scanned inventory, borrowing its admitted source when supplied. */
 export const materializeArtifactInventoryInScope = async (
   input: ArtifactExtractionInput,
   sourcePath: string,
   snapshot: ArtifactInventorySnapshot,
   signal?: AbortSignal,
-  transferredSource?: ActiveArtifactInventorySource,
+  scan?: {
+    readonly transferredSource: ActiveArtifactInventorySource | undefined;
+    readonly readFailures: ReadonlyMap<ArtifactOccurrence, string>;
+  },
 ): Promise<ArtifactExtractionResult> => {
+  const transferredSource = scan?.transferredSource;
   abortIfNeeded(signal);
   // A directory source must never acquire its own output as a new member on
   // the verification traversal. Resolve the selected parent before any write.
@@ -250,11 +267,17 @@ export const materializeArtifactInventoryInScope = async (
       "wxapkg",
       `wxapkg directory is ${containerMetadata.directory_status}; its complete contents cannot be extracted`,
     );
+  let selectedIds = input.occurrenceIds;
+  if (input.jarClass !== undefined) {
+    const chosen = selectJarClassOccurrences(snapshot, input.jarClass);
+    if (!chosen.ok)
+      throw new ArtifactReaderFailure("unavailable", chosen.error, {
+        userMessage: `${chosen.error}. Use inspect-artifact to check the stored paths, then retry with an exact occurrence ID when available.`,
+      });
+    selectedIds = chosen.value;
+  }
   const { available, selected: activeOccurrences } =
-    selectArtifactExtractionOccurrences(
-      snapshot.occurrences,
-      input.occurrenceIds,
-    );
+    selectArtifactExtractionOccurrences(snapshot.occurrences, selectedIds);
   const neededNodes = new Set(
     activeOccurrences.map(({ artifact_id: id }) => id),
   );
@@ -262,8 +285,6 @@ export const materializeArtifactInventoryInScope = async (
   for (const node of snapshot.nodes)
     if (neededNodes.has(node.artifact_id)) nodes.set(node.artifact_id, node);
   const selected = activeOccurrences.map((occurrence) => {
-    // REA never decrypts archive entries, so an encrypted entry makes the
-    // complete extraction unsupported rather than the archive invalid.
     if (occurrence.encrypted)
       throw unsupportedTarget(
         "extract_artifact",
@@ -271,25 +292,15 @@ export const materializeArtifactInventoryInScope = async (
         snapshot.manifest.root_format,
         `Archive entry ${occurrence.logical_path} is encrypted; REA does not decrypt archive entries, so the archive cannot be extracted completely`,
       );
-    // Inventory retains unavailable source occurrences, but extraction cannot
-    // materialize bytes it never observed.
     if (
       occurrence.entry_kind === "file" &&
       occurrence.artifact_id === null &&
       occurrence.hash_status === "unavailable"
     )
-      throw new ArtifactReaderFailure(
-        "unavailable",
-        `Inventoried source bytes are unavailable for ${occurrence.logical_path}`,
-        undefined,
-        occurrence.unpacked === true
-          ? {
-              logicalPath: occurrence.logical_path,
-              declaredSha256: null,
-              calculatedSha256: null,
-              unpacked: true,
-            }
-          : undefined,
+      throw unavailableFileFailure(
+        occurrence,
+        available,
+        scan?.readFailures.get(occurrence),
       );
     if (
       (occurrence.entry_kind !== "file" && occurrence.entry_kind !== "slice") ||
@@ -320,6 +331,50 @@ export const materializeArtifactInventoryInScope = async (
   });
 };
 
+const unavailableFileFailure = (
+  { logical_path: path, limitations, unpacked }: ArtifactOccurrence,
+  available: readonly ArtifactOccurrence[],
+  failure: string | undefined,
+): ArtifactReaderFailure => {
+  const detail = `Inventoried source bytes are unavailable for ${path}`;
+  if (unpacked === true)
+    return new ArtifactReaderFailure("unavailable", detail, undefined, {
+      logicalPath: path,
+      declaredSha256: null,
+      calculatedSha256: null,
+      unpacked: true,
+    });
+  const spelling = currentAnalysisRefusalSpelling();
+  const selector = spelling.control("occurrence_ids", "extract_artifact");
+  const inspect =
+    spelling.operationLabel?.("inspect_artifact") ?? "inspect_artifact";
+  const detailControl = spelling.control("detail", "inspect_artifact");
+  const reasons: string[] = [];
+  let remaining = 512;
+  const notes =
+    failure === undefined
+      ? limitations
+      : [failure, ...limitations.filter((note) => note !== failure)];
+  for (const text of notes) {
+    if (remaining <= 0) break;
+    const reason = ellipsisExcerpt(text, remaining);
+    const sentence = /[.!?…]$/u.test(reason) ? reason : `${reason}.`;
+    reasons.push(sentence);
+    remaining -= sentence.length + 1;
+  }
+  const userMessage = [
+    `Nothing was extracted because ${quotedExcerpt(path, 128)} cannot be read.`,
+    ...reasons,
+    available.some(
+      ({ artifact_id, encrypted, hash_status }) =>
+        artifact_id !== null && !encrypted && hash_status !== "unavailable",
+    )
+      ? `To extract other files, run ${inspect} with ${detailControl} complete. Pass the occurrence IDs of the files you want as ${selector}. Leave out the root ".", encrypted files, entries with hash_status unavailable and files inside nested archives.`
+      : "No other file at this level is available for extraction.",
+  ].join(" ");
+  return new ArtifactReaderFailure("unavailable", detail, { userMessage });
+};
+
 interface SelectedOccurrence {
   readonly occurrence: ArtifactOccurrence;
   readonly node: ArtifactNode;
@@ -331,7 +386,6 @@ interface ExtractedOccurrence {
   readonly sha256: string;
   readonly bytes_written: number;
   readonly created: true;
-  /** The selected occurrence's own limitations; not part of the file digest. */
   readonly limitations: readonly string[];
 }
 
@@ -456,7 +510,10 @@ const materializeSelection = async ({
         { kind: "failed", cause },
         [firstCleanup, ...remainingCleanup],
         output?.published === true && completed !== undefined
-          ? { kind: "artifact-extraction", extraction: completed }
+          ? ({
+              kind: "artifact-extraction",
+              extraction: completed,
+            } satisfies ArtifactExtractionPartialObservation)
           : undefined,
       );
     }
@@ -482,8 +539,6 @@ const writeSelectedEntries = async ({
   readonly traversal: ArtifactTraversalObservation;
   readonly signal: AbortSignal | undefined;
 }): Promise<void> => {
-  // Inventory sorting is stable within each path. Preserve that reader order:
-  // a path can name several independently selectable ZIP/TOC occurrences.
   const expected = new Map<
     string,
     { occurrences: ArtifactOccurrence[]; next: number }
@@ -500,8 +555,6 @@ const writeSelectedEntries = async ({
   const registry = new ArtifactPathRegistry();
   for await (const entry of traversal.entries(reader, signal)) {
     const path = normalizeArtifactPath(entry.path);
-    // Logical declarations may share a query path with a real file. They do
-    // not consume that file's selection or participate in materialization.
     if (entry.kind !== "file" && entry.kind !== "slice") continue;
     const queue = expected.get(path);
     const occurrence = queue?.occurrences[queue.next];
@@ -520,8 +573,6 @@ const writeSelectedEntries = async ({
     if (queue.next === queue.occurrences.length) expected.delete(path);
     const selectedItem = selected.get(occurrence.occurrence_id);
     if (selectedItem === undefined) continue;
-    // Validate the full reader inventory above, but only selected regular
-    // entries claim destination paths. Excluded declarations may collide.
     registry.add(path, entry.kind);
     preflight(entry);
     const stream = await reader.open(entry, signal);
@@ -590,7 +641,6 @@ const createExtractionResult = (
   const selectedIds = new Set(
     selected.map(({ occurrence }) => occurrence.occurrence_id),
   );
-  // A root contradiction covers the container bytes every extracted file came from.
   const rootId = inventory.occurrences.find(
     (row) => row.logical_path === ".",
   )?.occurrence_id;
@@ -621,8 +671,6 @@ const createExtractionResult = (
       extraction_id: `aex_${digestCanonicalValue(extractionSemantic, "Artifact")}`,
     },
     output_root: outputRoot,
-    // Each file keeps its occurrence's limitations, so the extraction's own
-    // list does not grow with the archive.
     artifacts: extracted.map(({ limitations, ...file }) =>
       limitations.length === 0
         ? file
@@ -643,7 +691,7 @@ const createExtractionResult = (
         : [
             `${String(limitedFiles)} extracted file(s) carry their inventory occurrence's limitations in artifacts[].limitations.`,
           ]),
-      input.occurrenceIds !== undefined
+      input.occurrenceIds !== undefined || input.jarClass !== undefined
         ? "Only caller-selected regular occurrences exposed by the active artifact reader were materialized; unselected entries and nested archive members were not extracted. Inventory integrity checks still cover the full input."
         : traversal.status === "complete"
           ? "All regular files exposed by the active artifact reader were materialized."
@@ -663,11 +711,6 @@ const createExtractionResult = (
   });
 };
 
-/**
- * Refuse a format without an extraction reader before inventory work starts.
- * The target kind, not the host, is unsupported by extraction. The error keeps
- * the caller's spelling of the path; I/O uses the canonical path.
- */
 const hasExecutablePack = async (
   probes: ArtifactEmbeddedFormatProbes,
 ): Promise<boolean> => {
@@ -689,6 +732,15 @@ const hasExecutablePack = async (
   return false;
 };
 
+const hasQtResources = async (
+  probes: ArtifactEmbeddedFormatProbes,
+): Promise<boolean> => {
+  const collections = await probes.qtResources();
+  const failure = probes.completedFacts().qtResourceRecognitionFailure;
+  if (failure !== undefined) throw failure;
+  return collections.length > 0;
+};
+
 const requireExtractableFormat = async (
   path: string,
   input: Pick<
@@ -704,9 +756,6 @@ const requireExtractableFormat = async (
 ): Promise<ArtifactEmbeddedFormatProbeFacts | undefined> => {
   const format = input.inputFormat;
   const directory = (await lstat(path)).isDirectory();
-  // A thin Mach-O has no child entries of its own: inventory lists only its
-  // root unless it carries an embedded pack, so it takes the same pack probe
-  // as ELF and PE while only the universal container has a slice reader.
   if (!directory && artifactFormatDescriptor(format)?.extractable !== true) {
     const detected = await withArtifactRegularFile(
       path,
@@ -725,6 +774,8 @@ const requireExtractableFormat = async (
           ((format === "elf" || format === "pe" || format === "mach-o") &&
             (await hasExecutablePack(probes))) ||
           (format === "pe" && (await hasEmbeddedManagedResources(probes))) ||
+          ((format === "elf" || format === "pe" || format === "mach-o") &&
+            (await hasQtResources(probes))) ||
           (format === "elf" &&
             (await locatesQualcommMbnHashSegment(
               (offset, length) =>
@@ -761,7 +812,6 @@ const requireExtractableFormat = async (
   return undefined;
 };
 
-/** Reader selection belongs to inventory classification, not the adapter hint. */
 const createReader = async (
   path: string,
   input: Pick<
@@ -819,15 +869,11 @@ const createReader = async (
       throw cause;
     }
   }
-  // DMG inventory may mount read-only, but extraction has no DMG authority.
   const reader =
     containerFormat === "dmg"
       ? undefined
       : createArtifactReader(path, containerFormat, {
           environment: input.environment,
-          // Inventory already records inaccessible descendants as omissions.
-          // Keep that traversal policy here; the selected-path check below
-          // still refuses any inventoried file that cannot be materialized.
           unreadableDirectories: "omit",
           selectedPath: absoluteCallerPath(
             input.selectedPath ?? input.inputPath,
@@ -853,8 +899,6 @@ const createReader = async (
 };
 
 const preflight = (entry: ArtifactEntry): void => {
-  // A directory or other non-byte entry is the caller's selection; an
-  // encrypted member holds bytes REA cannot read.
   if (entry.kind !== "file" && entry.kind !== "slice")
     throw new ArtifactReaderFailure(
       "path",

@@ -1,6 +1,6 @@
 [project]
 name = "reverse-api-engineer"
-version = "0.17.0"
+version = "0.20.0"
 description = "The agent that turns websites into APIs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,7 +27,6 @@ keywords = [
     "codegen",
     "python",
     "typescript",
-    "openapi",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -83,6 +82,9 @@ copilot = [
 codex = [
     "openai-codex>=0.167.1,<1",
 ]
+antigravity = [
+    "google-antigravity>=0.1.24,<1",
+]
 
 [project.urls]
 Homepage = "https://reverseapi.dev"
@@ -104,7 +106,7 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/reverse_api"]
 exclude = [
-    "src/reverse_api/cursor_bridge/node_modules/**",
+    "node_modules",
 ]
 
 [tool.hatch.build.targets.sdist]
@@ -120,7 +122,7 @@ exclude = [
     "uv.lock",
     # Local tooling (e2e harness, settings, worktrees, plans), never part of a release.
     ".claude/**",
-    "src/reverse_api/cursor_bridge/node_modules/**",
+    "node_modules",
     "website/**",
 ]
 
@@ -131,6 +133,7 @@ dev = [
     "pytest>=9.0.3",
     "pytest-cov>=6.0.0",
     "pytest-asyncio>=0.24.0",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.pytest.ini_options]
@@ -140,8 +143,7 @@ asyncio_mode = "auto"
 [tool.coverage.run]
 source = ["src/reverse_api"]
 omit = [
-    "src/reverse_api/cli.py",
-    "src/reverse_api/browser.py",
+    "src/reverse_api/browser/manual.py",
 ]
 
 [tool.coverage.report]

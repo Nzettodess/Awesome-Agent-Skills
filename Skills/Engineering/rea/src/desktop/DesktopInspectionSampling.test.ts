@@ -50,6 +50,7 @@ import {
   failedCaptureError,
   projectFailure,
 } from "../application/desktop/DesktopCaptureFailure.js";
+import { interceptFileCloses } from "../../tests/support/interceptFileCloses.js";
 
 type Route =
   | "runId"
@@ -60,7 +61,6 @@ type Route =
   | "children"
   | "cancelledStat";
 
-/** Actual procfs reader and file owner; only the selected path and native command port are recorded. */
 const samplingFiles = async (route: Route, cancel: () => void) => {
   const root = await createTestTempDirectory("desktop-sampling-owner-");
   const paths = new Map<number, string>();
@@ -133,22 +133,19 @@ const samplingFiles = async (route: Route, cancel: () => void) => {
       selected.add(handle.fd);
     return handle;
   });
-  const close = OwnedFileHandle.prototype.close;
-  vi.spyOn(OwnedFileHandle.prototype, "close").mockImplementation(
-    async function (this: OwnedFileHandle) {
-      if (selected.has(this.handle.fd)) {
-        handles.set(this.handle.fd, this);
-        if (route === "cancelledStat") {
-          await close.call(this);
-          cancel();
-          return;
-        }
-        if (!allowed.has(this.handle.fd))
-          throw new Error("controlled sampling descriptor close failure");
+  interceptFileCloses(async ({ owner, close }) => {
+    if (selected.has(owner.handle.fd)) {
+      handles.set(owner.handle.fd, owner);
+      if (route === "cancelledStat") {
+        await close();
+        cancel();
+        return;
       }
-      await close.call(this);
-    },
-  );
+      if (!allowed.has(owner.handle.fd))
+        throw new Error("controlled sampling descriptor close failure");
+    }
+    await close();
+  });
   onTestFinished(async () => {
     for (const [fd, owner] of handles) {
       allowed.add(fd);

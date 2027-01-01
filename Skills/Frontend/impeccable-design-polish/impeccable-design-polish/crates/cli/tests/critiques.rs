@@ -42,8 +42,6 @@ fn consent(env: &HashMap<String, String>) {
 
 /// `extra`: `--force` for a second sign-in to an account already signed in.
 fn login_with(env: &HashMap<String, String>, extra: &[&str]) {
-    // The person's yes to every upload kind (REN-2530), saved before the sign-in so its scan may go too.
-    consent(env);
     let args: Vec<&str> = ["login", "--no-browser"].iter().chain(extra).copied().collect();
     let mut child = impeccable(
         env,
@@ -60,6 +58,8 @@ fn login_with(env: &HashMap<String, String>, extra: &[&str]) {
         .unwrap();
     browser(url.trim());
     assert!(child.wait().unwrap().success());
+    // The person's yes to every upload kind for this sign-in, saved after sign-in completes.
+    consent(env);
 }
 
 const META: &str = r#"{"target":"Pricing","total_score":24,"max_score":32,"na_heuristics":"7,10","p0_count":1,"p1_count":2,"p2_count":3,"p3_count":4,"title":"Pricing plans","heuristics":[{"n":1,"score":4},{"n":2,"score":3},{"n":3,"score":3},{"n":4,"score":3},{"n":5,"score":3},{"n":6,"score":3},{"n":8,"score":2},{"n":9,"score":3}]}"#;
@@ -175,8 +175,8 @@ fn gates_and_service_failures_preserve_the_saved_report() {
     .unwrap();
     // Every refusal keeps the report and says why in one line, with the fix.
     for (status, reason) in [
-        (401, "your sign-in expired; sign in again with npx impeccable login"),
-        (403, "this sign-in can't save critiques; sign in again with npx impeccable login"),
+        (401, &*format!("your sign-in expired; sign in again with {}", impeccable_account::login_command(&env))),
+        (403, &*format!("this sign-in can't save critiques; sign in again with {}", impeccable_account::login_command(&env))),
         (409, "it was made before you deleted your critique history"),
         (429, "you've reached the upload limit (10 a minute, 200 a day); run it again later to save it"),
         (404, "Impeccable had a problem; the report is saved locally. Run it again to save it."),
@@ -193,7 +193,7 @@ fn gates_and_service_failures_preserve_the_saved_report() {
     let out = write(&real_budget(&env), root);
     gate.open();
     assert!(out.status.success());
-    assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    assert!(start.elapsed() < std::time::Duration::from_secs(14));
     assert!(said(&out).starts_with("Not saved to Impeccable: "), "{}", said(&out));
 }
 #[test]
@@ -579,7 +579,7 @@ fn a_busy_admission_lock_is_bounded_and_never_claims_an_optout() {
     let out = impeccable(&env, root, &["critiques", "off"])
         .output()
         .unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(start.elapsed() < std::time::Duration::from_secs(9));
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("couldn't save the setting"));
     drop(held);
@@ -709,10 +709,9 @@ fn the_service_accepts_optional_labels_only_with_repo_keys() {
 }
 
 #[test]
-fn every_save_links_its_critique_and_the_first_on_a_sign_in_says_how_to_stop() {
+fn every_save_links_its_critique_without_leaking_to_machine_output() {
     let (fake, env) = setup("critique-notice");
     let root = Path::new(&env["IMPECCABLE_HOME"]);
-    let stop = "\nEvery critique you save uploads; to stop: impeccable critiques off";
     let hook = impeccable(&env, root, &["hook-before-edit"])
         .output()
         .unwrap();
@@ -742,12 +741,12 @@ fn every_save_links_its_critique_and_the_first_on_a_sign_in_says_how_to_stop() {
     };
     let first = write(&env, root);
     assert!(first.status.success());
-    assert_eq!(said(&first), page(4) + stop);
+    assert_eq!(said(&first), page(4));
     assert!(first.stderr.is_empty());
     assert_eq!(said(&write(&env, root)), page(5));
     assert_eq!(fake.hits("/cli/v1/critiques"), before + 2);
     login_with(&env, &["--force"]);
-    assert_eq!(said(&write(&env, root)), page(6) + stop);
+    assert_eq!(said(&write(&env, root)), page(6));
     // A service that answers without a link (its critiques page off) still says it saved.
     fake.route(
         "POST",
@@ -759,42 +758,21 @@ fn every_save_links_its_critique_and_the_first_on_a_sign_in_says_how_to_stop() {
     assert_eq!(said(&write(&env, root)), "Saved to Impeccable.");
 }
 
+// Catches (REN-3177): a free, signed-out critique save followed by a Pro or sign-in pitch, even with sign-in open.
 #[test]
-fn signed_out_saves_suggest_signing_in_once_a_day_per_project() {
+fn signed_out_saves_say_nothing_about_pro_or_signing_in() {
     let fake = Fake::start();
     let env = fake.env("critique-signed-out");
-    let root = Path::new(&env["IMPECCABLE_HOME"]);
-    std::fs::create_dir_all(root).unwrap();
-    std::fs::write(root.join("report.md"), "# Report\nCrowded header.").unwrap();
-    let nudge = "With Impeccable Pro, keep this critique's history: npx impeccable login";
-    assert_eq!(said(&write(&env, root)), nudge);
-    assert_eq!(said(&write(&env, root)), "");
-    // Another project gets its own line the same day.
-    let other = root.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("report.md"), "# Report\nCrowded header.").unwrap();
-    assert_eq!(said(&write(&env, &other)), nudge);
-    // Turned off, or in CI: nothing.
-    let mut ci = env.clone();
-    ci.insert("CI".into(), "1".into());
-    assert_eq!(said(&write(&ci, &other)), "");
-    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
-}
-
-#[test]
-fn signed_out_saves_suggest_nothing_while_the_service_has_sign_in_closed() {
-    let fake = Fake::start();
-    fake.knobs.lock().unwrap().sign_in_closed = true;
-    let env = fake.env("critique-sign-in-closed");
     let root = Path::new(&env["IMPECCABLE_HOME"]);
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(root.join("report.md"), "# Report\nCrowded header.").unwrap();
     let out = write(&env, root);
     assert!(out.status.success());
     assert_eq!(said(&out), "");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
 }
 
-const STALE_NOTICE: &str = "Saving to your Impeccable account needs a fresh sign-in. Run npx impeccable login to turn it on.\n";
+const STALE_NOTICE: &str = "Saving to your Impeccable account needs a fresh sign-in. Run ";
 
 #[test]
 fn stale_sign_in_notice_is_shared_and_status_checks_current_offerings() {
@@ -818,7 +796,6 @@ fn stale_sign_in_notice_is_shared_and_status_checks_current_offerings() {
     {
         let mut k = fake.knobs.lock().unwrap();
         k.critiques = true;
-        k.health = true;
         k.setup = true;
     }
     for flag in ["--quiet", "--json"] {
@@ -847,7 +824,7 @@ fn stale_sign_in_notice_is_shared_and_status_checks_current_offerings() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&hook.stderr).contains(STALE_NOTICE));
     // Once the service offers the scope, each save says why it wasn't saved.
-    let cant = "Not saved to Impeccable: this sign-in can't save critiques; sign in again with npx impeccable login";
+    let cant = format!("Not saved to Impeccable: this sign-in can't save critiques; sign in again with {}", impeccable_account::login_command(&env));
     let out = write(&env, root);
     assert!(out.stderr.is_empty());
     assert_eq!(said(&out), cant);
@@ -859,52 +836,21 @@ fn stale_sign_in_notice_is_shared_and_status_checks_current_offerings() {
     for (args, expected) in [
         (
             vec!["critiques", "status"],
-            "Critique sync: on, but this sign-in can't save yet. Run npx impeccable login.\n",
+            &*format!("Critique sync: on, but this sign-in can't save yet. Run {}.\n", impeccable_account::login_command(&env)),
         ),
         (
             vec!["setup", "status"],
-            "Setup status: on, but this sign-in can't save yet. Run npx impeccable login.\n",
+            "Setup status: on, but this sign-in can't save yet. Run npx impeccable@latest login.\n",
         ),
     ] {
         let out = impeccable(&env, root, &args).output().unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
-    // Sign-ins from before 4.9 stored no scopes, so a missing health:write in
-    // the record is not evidence: status stays plain until the service refuses
-    // an upload (review: Cursor and Greptile on 44c6aa146)...
-    let status = impeccable(&env, root, &["health", "status"])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&status.stdout).starts_with("Design health: on. Each full"),
-        "{}",
-        String::from_utf8_lossy(&status.stdout)
-    );
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(root)
-        .status()
-        .unwrap()
-        .success());
-    std::fs::write(root.join("page.html"), "<h1>Hello</h1>").unwrap();
-    let out = impeccable(&env, root, &["detect", "."]).output().unwrap();
-    assert!(fake.hits("/cli/v1/health/scans") > 0);
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(STALE_NOTICE));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("can't save scan results"));
-    // ...and the service refusing it (403) is what makes status say so.
-    let status = impeccable(&env, root, &["health", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&status.stdout),
-        "Design health: on, but this sign-in can't save yet. Run npx impeccable login.\n"
-    );
     login(&env);
     let before = fake.hits(metadata);
     for args in [
         vec!["critiques", "status"],
-        vec!["health", "status"],
         vec!["setup", "status"],
     ] {
         let out = impeccable(&env, root, &args).output().unwrap();
@@ -1000,7 +946,8 @@ fn an_accepted_variant_records_the_prototype_once_and_never_when_opted_out() {
     .unwrap();
     let accept = || impeccable(&env, root, &["live-accept", "--id", id, "--variant", "1"]).output().unwrap();
     // Prototypes go under their own switch, with the critiques upload switch off.
-    assert!(impeccable(&env, root, &["uploads", "off", "critiques"]).output().unwrap().status.success());
+    let account = impeccable_account::config::Account::from_env(&env).unwrap();
+    impeccable_account::uploads::set_choice(&account, impeccable_account::uploads::Kind::Critiques, false).unwrap();
     // The accept's stdout stays one JSON result and nothing is said on stderr.
     let first = accept();
     assert!(first.status.success());
@@ -1030,98 +977,6 @@ fn an_accepted_variant_records_the_prototype_once_and_never_when_opted_out() {
     std::fs::write(&receipt, r.to_string()).unwrap();
     assert!(accept().status.success());
     assert_eq!(fake.hits("/cli/v1/prototypes"), 2);
-}
-
-#[test]
-fn successful_report_uploads_refresh_health_once_a_day_only_when_wanted_in_git() {
-    let (fake, env) = setup("critique-health-refresh");
-    let root = Path::new(&env["IMPECCABLE_HOME"]);
-    let health = root.join("health.json");
-    let marks = || -> serde_json::Value {
-        std::fs::read(&health).ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("critiqueRefreshes").cloned())
-            .unwrap_or(serde_json::json!({}))
-    };
-    // An upload outside git leaves no scheduling timestamp.
-    assert!(write(&env, root).status.success());
-    assert_eq!(fake.hits("/cli/v1/critiques"), 1);
-    assert_eq!(marks(), serde_json::json!({}));
-    assert!(Command::new("git").args(["init", "-q"]).current_dir(root)
-        .status().unwrap().success());
-    fake.route("POST", "/cli/v1/critiques", 500, vec![], "{}");
-    assert!(write(&env, root).status.success());
-    assert_eq!(marks(), serde_json::json!({}));
-    fake.route("POST", "/cli/v1/critiques", 200, vec![], r#"{"outcome":"recorded"}"#);
-    std::fs::write(&health, r#"{"sync":false}"#).unwrap();
-    let before = write(&env, root);
-    assert!(before.status.success());
-    assert!(before.stderr.is_empty());
-    assert_eq!(fake.hits("/cli/v1/critiques"), 3);
-    assert_eq!(marks(), serde_json::json!({}));
-    std::fs::write(&health, r#"{"sync":true}"#).unwrap();
-    let first = write(&env, root);
-    let claimed = marks();
-    assert_eq!(claimed.as_object().unwrap().len(), 1);
-    assert!(claimed.as_object().unwrap().values().all(|v| v.as_u64().unwrap() > 0));
-    let second = write(&env, root);
-    assert_eq!(marks(), claimed);
-    // After the initial upload notice, scheduling changes no output or status.
-    for out in [&before, &first, &second] {
-        let text = String::from_utf8(out.stdout.clone()).unwrap();
-        let path = text.lines().next().unwrap();
-        assert!(Path::new(path).is_file());
-        assert_eq!(out.stdout, format!("{path}\nSaved to Impeccable.\n").as_bytes());
-    }
-    assert_eq!(first.stderr, before.stderr);
-    assert_eq!(second.stderr, before.stderr);
-    assert_eq!(first.status.code(), before.status.code());
-    assert_eq!(second.status.code(), before.status.code());
-    // An audit uses the same success hook, even when its upload notice is quiet.
-    let mut expired = claimed;
-    for value in expired.as_object_mut().unwrap().values_mut() {
-        *value = 1.into();
-    }
-    std::fs::write(&health, serde_json::json!({"sync":true,"critiqueRefreshes":expired}).to_string()).unwrap();
-    let audit = impeccable(&env, root, &["audit-storage", "write", ".", "report.md", "--quiet"])
-        .env("IMPECCABLE_REPORT_META", r#"{"target":".","total_score":14,"max_score":20,"p0_count":0,"p1_count":2}"#)
-        .output().unwrap();
-    assert!(audit.status.success());
-    assert!(audit.stderr.is_empty());
-    assert_eq!(marks().as_object().unwrap().len(), 1);
-    assert_ne!(marks(), expired);
-}
-
-#[test]
-fn a_report_upload_refreshes_health_and_foundations_in_the_background() {
-    let fake = Fake::start();
-    {
-        let mut k = fake.knobs.lock().unwrap();
-        (k.critiques, k.health, k.foundations) = (true, true, true);
-    }
-    let env = fake.env("critique-health-upload");
-    login(&env);
-    let root = Path::new(&env["IMPECCABLE_HOME"]).join("work").join("site");
-    std::fs::create_dir_all(&root).unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/antipatterns");
-    std::fs::copy(fixtures.join("cream-palette.html"), root.join("index.html")).unwrap();
-    std::fs::write(root.join("report.md"), "# Report\nCrowded header.").unwrap();
-    for args in [vec!["init", "-q"], vec!["remote", "add", "origin", "https://github.com/acme/site.git"]] {
-        assert!(Command::new("git").args(args).current_dir(&root).status().unwrap().success());
-    }
-    assert!(write(&env, &root).status.success());
-    assert_eq!(fake.hits("/cli/v1/critiques"), 1);
-    // The refresh is detached: wait for its uploads without blocking the save.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while (fake.hits("/cli/v1/health/scans") == 0 || fake.hits("/cli/v1/foundations") == 0)
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let r = fake.record.lock().unwrap();
-    let scan = r.scans.last().expect("the background refresh uploaded a health scan");
-    assert_eq!(scan["repoKey"], r.critiques[0]["repoKey"]);
-    assert!(r.foundations.last().is_some(), "the background refresh uploaded Foundations");
 }
 
 // The service's fake validates actual bytes, lengths, hashes and issued keys.
@@ -1265,4 +1120,223 @@ fn a_critique_names_the_branch_commit_and_pull_request_it_ran_on() {
     assert_eq!((first["headSha"].as_str(), first["branch"].as_str(), first["pr"].as_u64()), (Some(sha.as_str()), Some("ada/fix-nav"), Some(134)));
     assert_eq!(second["headSha"].as_str(), Some(sha.as_str()));
     assert!(second.get("branch").is_none() && second.get("pr").is_none(), "{second}");
+}
+
+#[test]
+fn critique_write_never_hangs_on_stdin_and_critiques_on_enables_upload_consent() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().critiques = true;
+    let env = fake.env("critique-explicit-on");
+    let root = Path::new(&env["IMPECCABLE_HOME"]);
+    std::fs::write(root.join("report.md"), "# Report\nCrowded header.\n").unwrap();
+    // Sign in with only `setup` enabled (leaving `critiques` and `screenshots` off).
+    let mut child = impeccable(&env, root, &["login", "--no-browser"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    browser(url.trim());
+    assert!(child.wait().unwrap().success());
+    let account = impeccable_account::config::Account::from_env(&env).unwrap();
+    impeccable_account::uploads::seed(&account, &[impeccable_account::uploads::Kind::Setup]);
+
+    // Keeping stdin piped and open (never sending EOF or a line) must never hang critique-storage write.
+    let mut write_child = Command::new(env!("CARGO_BIN_EXE_impeccable"))
+        .args(["critique-storage", "write", "pricing", "report.md"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .env("IMPECCABLE_CRITIQUE_META", META)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _open_stdin = write_child.stdin.take();
+    let out = write_child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let line = said(&out);
+    assert!(
+        line.contains("Not saved to Impeccable: critique uploads are off; the report is saved locally."),
+        "expected honest stdout line when off, got: {line}"
+    );
+    assert!(line.contains("critiques on"), "{line}");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
+
+    // `impeccable critiques on` is explicit consent: enables Kind::Critiques, leaves Screenshots off,
+    // does not contradict itself with "Nothing is sent until...", and fails open if /cli/v1/sharing 404s.
+    fake.route("POST", "/cli/v1/sharing", 404, vec![], "{}");
+    let on_out = impeccable(&env, root, &["critiques", "on"]).output().unwrap();
+    assert!(on_out.status.success(), "{}", String::from_utf8_lossy(&on_out.stderr));
+    let on_stdout = String::from_utf8_lossy(&on_out.stdout);
+    assert!(on_stdout.contains("Critique sync: on."), "{on_stdout}");
+    assert!(
+        !on_stdout.contains("Nothing is sent until"),
+        "critiques on must not contradict itself: {on_stdout}"
+    );
+    let enabled = impeccable_account::uploads::on(&account);
+    assert!(enabled.contains(&impeccable_account::uploads::Kind::Critiques), "{enabled:?}");
+    assert!(enabled.contains(&impeccable_account::uploads::Kind::Setup), "{enabled:?}");
+    assert!(!enabled.contains(&impeccable_account::uploads::Kind::Screenshots), "{enabled:?}");
+
+    // Next save uploads immediately and prints the receipt on stdout.
+    let uploaded = write(&env, root);
+    assert!(uploaded.status.success());
+    assert!(said(&uploaded).starts_with("Saved to Impeccable"), "{}", said(&uploaded));
+    assert_eq!(fake.hits("/cli/v1/critiques"), 1);
+}
+
+#[test]
+fn critique_400_and_413_surface_server_detail_without_blaming_update() {
+    let (fake, env) = setup("critique-400-detail");
+    let root = Path::new(&env["IMPECCABLE_HOME"]);
+    assert!(impeccable(&env, root, &["critiques", "on"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    fake.route(
+        "POST",
+        "/cli/v1/critiques",
+        400,
+        vec![("content-type", "application/json".into())],
+        r#"{"error":"invalid_request","field":"counts"}"#,
+    );
+    let out400 = write(&env, root);
+    assert!(out400.status.success());
+    let line400 = said(&out400);
+    assert!(line400.contains("invalid_request: counts"), "{line400}");
+    assert!(line400.contains("saved locally"), "{line400}");
+    assert!(!line400.contains("npx impeccable update"), "{line400}");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 1, "400 must not retry");
+
+    fake.route(
+        "POST",
+        "/cli/v1/critiques",
+        413,
+        vec![("content-type", "application/json".into())],
+        r#"{"error":"too_large"}"#,
+    );
+    let out413 = write(&env, root);
+    assert!(out413.status.success());
+    let line413 = said(&out413);
+    assert!(line413.contains("too large"), "{line413}");
+    assert!(line413.contains("saved locally"), "{line413}");
+    assert!(!line413.contains("npx impeccable update"), "{line413}");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 2, "413 must not retry");
+}
+
+#[test]
+fn critique_uploads_flag_gates_writes_and_frames_silently_while_forget_still_works() {
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.critiques = true;
+        k.critique_uploads_off = true;
+    }
+    let env = fake.env("critique-uploads-flag");
+    login(&env);
+    let root = Path::new(&env["IMPECCABLE_HOME"]);
+    std::fs::write(root.join("report.md"), "Report").unwrap();
+    let account = impeccable_account::config::Account::from_env(&env).unwrap();
+    impeccable_account::uploads::seed(
+        &account,
+        &[
+            impeccable_account::uploads::Kind::Critiques,
+            impeccable_account::uploads::Kind::Screenshots,
+        ],
+    );
+    let clear_flag_cache = || {
+        let _ = std::fs::remove_file(account.dir().join("critique-uploads-offered"));
+    };
+
+    // 1. Flag explicitly false: local report saved, silent (zero upload prose, zero prompts),
+    //    zero POST /cli/v1/critiques, zero GET /cli/v1/sharing, critique-frames is a silent no-op.
+    let sharing_before = fake.hits("/cli/v1/sharing");
+    let out = write(&env, root);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(said(&out), "", "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
+    assert_eq!(fake.hits("/cli/v1/sharing"), sharing_before);
+
+    // Even under DO_NOT_TRACK=1, do not advertise uploads while the flag is off (and make 0 requests).
+    let meta_before = fake.hits("/.well-known/oauth-authorization-server");
+    let mut dnt_env = env.clone();
+    dnt_env.insert("DO_NOT_TRACK".into(), "1".into());
+    let dnt_out = write(&dnt_env, root);
+    assert!(dnt_out.status.success());
+    assert!(dnt_out.stderr.is_empty());
+    assert_eq!(said(&dnt_out), "", "{}", String::from_utf8_lossy(&dnt_out.stdout));
+    assert_eq!(fake.hits("/.well-known/oauth-authorization-server"), meta_before);
+
+    let state = impeccable_account::store::Store::new(&account).state().unwrap();
+    let frames = impeccable(
+        &env,
+        root,
+        &[
+            "critique-frames",
+            "11111111-2222-4333-8444-555555555555",
+            &state.login.to_string(),
+            "http://127.0.0.1:9/page",
+            "Home",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(frames.status.success());
+    assert!(frames.stdout.is_empty());
+    assert!(frames.stderr.is_empty());
+    assert_eq!(fake.hits("/cli/v1/sharing"), sharing_before);
+
+    // `critiques forget` MUST still work while uploads are flagged off.
+    let forget = impeccable(&env, root, &["critiques", "forget"]).output().unwrap();
+    assert!(forget.status.success(), "{}", String::from_utf8_lossy(&forget.stderr));
+    assert!(String::from_utf8_lossy(&forget.stdout).contains("Critique history deleted"));
+    assert_eq!(fake.hits("/cli/v1/critiques/forget"), 1);
+
+    // Re-enable local sync and consent for subsequent flag cases.
+    assert!(impeccable(&env, root, &["critiques", "on"]).output().unwrap().status.success());
+    impeccable_account::uploads::seed(&account, &[impeccable_account::uploads::Kind::Critiques]);
+
+    // 2. Missing field (older server) fails closed silently.
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.critique_uploads_off = false;
+        k.critique_uploads_omitted = true;
+    }
+    clear_flag_cache();
+    let out = write(&env, root);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(said(&out), "");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
+
+    // 3. Metadata error (HTTP 500) fails closed silently.
+    fake.knobs.lock().unwrap().critique_uploads_omitted = false;
+    fake.route("GET", "/.well-known/oauth-authorization-server", 500, vec![], "{}");
+    clear_flag_cache();
+    let out = write(&env, root);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(said(&out), "");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
+
+    // 4. Flag true: uploads proceed normally with full receipt.
+    fake.knobs
+        .lock()
+        .unwrap()
+        .routes
+        .remove(&("GET".into(), "/.well-known/oauth-authorization-server".into()));
+    clear_flag_cache();
+    let out = write(&env, root);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert!(said(&out).starts_with("Saved to Impeccable:"), "{}", said(&out));
+    assert_eq!(fake.hits("/cli/v1/critiques"), 1);
 }

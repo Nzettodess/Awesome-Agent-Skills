@@ -16,7 +16,7 @@ use super::{
     apply_static_declaration, collect_static_css_rules, collect_static_css_rules_from,
     compare_static_priority, is_static_inherited_prop, make_default_style,
     normalize_static_css_value, parse_static_style_attribute, static_default_style, CssRule,
-    DeclMeta, SpecifiedDecl, SpecifiedStore, StyleValues, UrlBase, STATIC_DEFAULT_STYLE,
+    DeclMeta, LayerOrder, SpecifiedDecl, SpecifiedStore, StyleValues, UrlBase, STATIC_DEFAULT_STYLE,
 };
 use crate::dom::{StaticDocument, StaticElement};
 use crate::profile::{self, Meta, ProfileSink};
@@ -168,12 +168,13 @@ impl StaticCss {
     /// The rules of the whole text in cascade order. With no foreign sheet
     /// this is one parse of the joined text, exactly as before; a foreign
     /// sheet is parsed on its own so its urls can be told apart, and the
-    /// order numbers run on across the stretches.
+    /// order numbers and the cascade layers run on across the stretches.
     pub fn rules(&self) -> Vec<CssRule> {
         if self.foreign_sheets.is_empty() {
             return collect_static_css_rules(&self.text);
         }
         let mut rules: Vec<CssRule> = Vec::new();
+        let mut layers = LayerOrder::default();
         let mut cursor = 0usize;
         for sheet in &self.foreign_sheets {
             if sheet.start > cursor {
@@ -182,6 +183,7 @@ impl StaticCss {
                     stretch,
                     rules.len() as i64,
                     None,
+                    &mut layers,
                 ));
             }
             let base = UrlBase::new(&sheet.dir, &self.page_dir);
@@ -190,6 +192,7 @@ impl StaticCss {
                 stretch,
                 rules.len() as i64,
                 Some(&base),
+                &mut layers,
             ));
             cursor = sheet.end;
         }
@@ -199,15 +202,18 @@ impl StaticCss {
                 stretch,
                 rules.len() as i64,
                 None,
+                &mut layers,
             ));
         }
+        layers.rank(&mut rules);
         rules
     }
 }
 
 /// JS: css-cascade.mjs#collectStaticCssText(root, fileDir, profile, filePath, modules)
-/// The text of every `<style>` element plus every local `<link rel=stylesheet>`
-/// resolved relative to `file_dir` (query/hash stripped), joined with `\n`.
+/// The text of every `<style>` element and every local `<link rel=stylesheet>`
+/// resolved relative to `file_dir` (query/hash stripped), in document order,
+/// joined with `\n`.
 /// `warn` receives the JS `process.stderr.write` notice for an unreadable
 /// linked stylesheet (once per resolved path per scan).
 ///
@@ -249,19 +255,20 @@ pub fn collect_static_css_text(
     };
     let mut warned_missing_stylesheets: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    for style_el in doc.query_selector_all("style") {
-        if stylesheet_media_matches(&style_el) {
-            let text = super::media::screen_styles(&style_el.text_content());
-            push(&mut css, &text, None);
-            pattern_texts.push(text);
-        }
-    }
-    for link in doc.query_selector_all("link") {
-        if !stylesheet_media_matches(&link) {
+    // In document order, as the browser cascades them: a `<style>` after a
+    // `<link>` wins their ties.
+    for sheet in doc.query_selector_all("style, link") {
+        if !stylesheet_media_matches(&sheet) {
             continue;
         }
-        let rel = link.get_attribute("rel").unwrap_or("");
-        let href = link.get_attribute("href").unwrap_or("");
+        if sheet.tag_lower() == "style" {
+            let text = super::media::screen_styles(&sheet.text_content());
+            push(&mut css, &text, None);
+            pattern_texts.push(text);
+            continue;
+        }
+        let rel = sheet.get_attribute("rel").unwrap_or("");
+        let href = sheet.get_attribute("href").unwrap_or("");
         if !STYLESHEET_REL_RE.is_match(rel) || href.is_empty() || REMOTE_HREF_RE.is_match(href) {
             continue;
         }
@@ -466,9 +473,9 @@ fn pseudo_decls(rule: &CssRule) -> IndexMap<String, String> {
 /// `100%`): a declared `width`, `height`, `inline-size`, or `block-size`
 /// wins over the far offset (a CSS-wide reset keyword does not: `initial`,
 /// `unset`, and `revert` compute to `auto`, no user-agent sheet sizing a
-/// pseudo, and `revert-layer` rolls back to a lower cascade layer, which
-/// this cascade flattens, so it is read as the same reset and a lower
-/// layer's size is not followed), and a `max-width` or `max-height` below
+/// pseudo, and `revert-layer` rolls back to a lower cascade layer, whose
+/// declarations this cascade does not keep once they lose, so it is read as
+/// the same reset), and a `max-width` or `max-height` below
 /// the box (anything but `none`, `100%`, or such a reset) caps it, so such
 /// a pseudo is a decoration, not an overlay.
 fn pseudo_covers_box(decls: &IndexMap<String, String>) -> bool {
@@ -485,8 +492,8 @@ fn pseudo_covers_box(decls: &IndexMap<String, String>) -> bool {
     // The CSS-wide keywords reset a size to its initial value: `auto` for
     // the four size properties, `none` for the maximums. A size so reset
     // stretches as an undeclared one does. `revert-layer` is among them
-    // because the cascade flattens `@layer`, so a lower layer's size is not
-    // followed.
+    // because the cascade keeps only the winner, so a lower layer's size is
+    // not followed.
     let reset = |v: &str| matches!(v, "initial" | "unset" | "revert" | "revert-layer");
     let lets_stretch = |keys: [&str; 2]| {
         keys.iter().all(|k| match get(k) {
@@ -923,6 +930,7 @@ pub fn build_static_style_map(
                         for d in &rule.declarations {
                             let meta = DeclMeta {
                                 important: d.important,
+                                layer: rule.layer,
                                 specificity: rule.specificity,
                                 order: rule.order,
                                 inline: false,
@@ -983,6 +991,7 @@ pub fn build_static_style_map(
                         }
                         let meta = DeclMeta {
                             important: decl.important,
+                            layer: rule.layer,
                             specificity: rule.specificity,
                             order: rule.order,
                             inline: false,
@@ -1066,6 +1075,8 @@ pub fn build_static_style_map(
                 for decl in parse_static_style_attribute(&style_text, inline_order) {
                     let meta = DeclMeta {
                         important: decl.important,
+                        // Never read: `inline` decides before the layer.
+                        layer: 0,
                         specificity: [1, 0, 0],
                         order: decl.order,
                         inline: true,
@@ -1305,19 +1316,75 @@ fn compute_styles(
                 }
             }
         }
-        // Minimal user-agent emphasis styles. Author declarations below
-        // still win, including explicit normal/inherit resets.
-        if doc.element(node).is_some_and(|el| matches!(el.tag_lower().as_str(), "em" | "i" | "cite" | "dfn" | "var" | "address")) {
-            values.insert("fontStyle".to_string(), "italic".to_string());
+        // Minimal user-agent defaults (emphasis + browser heading scale/weight).
+        // Author declarations below still win, including explicit normal/inherit resets.
+        if let Some(el) = doc.element(node) {
+            let tag = el.tag_lower();
+            match tag.as_str() {
+                "em" | "i" | "cite" | "dfn" | "var" | "address" => {
+                    values.insert("fontStyle".to_string(), "italic".to_string());
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if !specified_map.contains_key("fontSize") => {
+                    let factor = match tag.as_str() {
+                        "h1" => 2.0,
+                        "h2" => 1.5,
+                        "h3" => 1.17,
+                        "h4" => 1.0,
+                        "h5" => 0.83,
+                        _ => 0.67,
+                    };
+                    if let Some(parent_px) = values
+                        .get("fontSize")
+                        .map(|v| impeccable_core::js::parse_float(v))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                    {
+                        values.insert(
+                            "fontSize".to_string(),
+                            format!("{}px", impeccable_core::js::number_to_string(parent_px * factor)),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         let mut layers_unknown = false;
+        // Resolve an author-declared fontSize first so em-based properties
+        // (letterSpacing, lineHeight) written earlier in the same block use
+        // the element's final font size regardless of declaration order.
+        if let Some(decl) = specified_map.get("fontSize") {
+            let next = normalize_static_css_value(
+                "fontSize",
+                &decl.value,
+                &custom_props,
+                parent_style.as_deref(),
+                Some(&values),
+                root_font_px,
+            );
+            let (next, unknown) = shorthand_slot_or_default("fontSize", next);
+            layers_unknown |= unknown;
+            values.insert("fontSize".to_string(), next);
+        }
         for (prop, decl) in specified_map {
-            if prop.starts_with("--") {
+            if prop.starts_with("--") || prop == "fontSize" {
                 continue;
             }
+            let pair_value;
+            let raw = if let Some(side) = decl.logical_pair_side {
+                let resolved = super::checks_shim::resolve_var_refs(&decl.value, &custom_props);
+                let parts = super::values::split_css_tokens(&resolved);
+                pair_value = match parts.len() {
+                    1 | 2 => parts[side.min(parts.len() - 1)].clone(),
+                    // An invalid-at-computed-value shorthand resets both
+                    // non-inherited spacing sides to their initial value.
+                    _ => static_default_style(prop).unwrap_or("").to_string(),
+                };
+                pair_value.as_str()
+            } else {
+                decl.value.as_str()
+            };
             let next = normalize_static_css_value(
                 prop,
-                &decl.value,
+                raw,
                 &custom_props,
                 parent_style.as_deref(),
                 Some(&values),

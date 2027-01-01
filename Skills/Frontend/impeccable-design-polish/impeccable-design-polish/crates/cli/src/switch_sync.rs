@@ -108,7 +108,11 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
     let Some(remote) = link.fetch() else { return "skipped: Impeccable didn't answer" };
     let page = remote.me.unwrap_or_default();
     let catalog: Vec<&str> = agent_block::CATALOG.iter().map(|(id, _, _)| *id).collect();
-    let refs: Vec<&str> = page.iter().map(String::as_str).filter(|id| catalog.contains(id)).collect();
+    // Only the session-wide switches go to agents; `context` prints the rest.
+    let refs: Vec<&str> = page.iter().map(String::as_str).filter(|id| catalog.contains(id) && agent_block::session_switch(id)).collect();
+    // Without the person's yes, files outside the project only lose lines: whatever an older
+    // version wrote that no longer belongs comes out, and nothing is added.
+    let allowed = crate::agent_consent::allowed(&io.env);
     let mut changed = false;
     // An agent connected to Loop on this machine keeps the Loop line whatever the page holds, so a
     // `loop connect` is never undone in silence by the next refresh (impeccable-lead, REN-2877).
@@ -121,17 +125,77 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
         let harness = rule_file_harness(agent);
         let root = file.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let hook = source(io, harness, &root) == Source::Hook;
-        let mut on = file_set(&refs, hook, keeps_loop_line(agent, &loop_agents));
+        let keeps = keeps_loop_line(agent, &loop_agents);
+        let mut on = file_set(&refs, hook, keeps);
         // No Loop line where Loop isn't offered, whatever the page holds (REN-3045).
-        if !loop_offered_in(agent) || rule_read_by_unoffered(io, harness, &root) {
+        if !loop_line_allowed(agent, keeps) {
             on.retain(|id| *id != "loop");
         }
-        match agent_block::write_switches(&file, &on) {
+        let there = agent_block::switches_in(&file).unwrap_or_default();
+        // A taste line `loop connect --taste` added at the person's yes is Loop's to take out.
+        if there.contains(&"taste") && !on.contains(&"taste") && crate::loop_connect::taste_line_answered(io, &file) {
+            on.push("taste");
+        }
+        // Without a yes, only lines come out: what stays keeps its bytes.
+        let written = if allowed {
+            agent_block::write_switches_for(&file, &on, Some(block_harness(agent, keeps)))
+        } else {
+            let gone: Vec<&str> = there.iter().copied().filter(|id| !on.contains(id)).collect();
+            agent_block::drop_switches(&file, &gone)
+        };
+        match written {
             Ok(wrote) => changed |= wrote,
             Err(_) => return "skipped: a rule file couldn't be written",
         }
     }
-    if let Some(cursor) = agent_block::cursor_personal_file(io) {
+    // Claude Code is hook-only: ensure the user-level SessionStart hook is installed in every
+    // Claude config folder we touch, then strip any legacy Impeccable block from its CLAUDE.md.
+    for root in crate::claude_session::config_dirs(io) {
+        if !link.still_current() { return "skipped: not signed in"; }
+        if allowed {
+            crate::claude_session::install_for(io, &root);
+        } else {
+            // No hook without a yes: a block an older version left in CLAUDE.md keeps only its
+            // session lines.
+            let file = root.join("CLAUDE.md");
+            let taste = crate::loop_connect::taste_line_answered(io, &file);
+            let gone: Vec<&str> = agent_block::switches_in(&file).unwrap_or_default().into_iter()
+                .filter(|id| !agent_block::session_switch(id) && !(taste && *id == "taste"))
+                .collect();
+            match agent_block::drop_switches(&file, &gone) {
+                Ok(wrote) => changed |= wrote,
+                Err(_) => return "skipped: a rule file couldn't be written",
+            }
+        }
+        if claude_user_hook_wired(io, &root) {
+            if crate::loop_connect::migrate_claude_taste_to_hook(io, &root).is_err() {
+                return "skipped: a rule file couldn't be written";
+            }
+            // The hook carries the lines, so CLAUDE.md's block goes; without a yes, by deleting its
+            // switch lines alone, so nothing else in the file moves.
+            let file = root.join("CLAUDE.md");
+            let every: Vec<&str> = agent_block::CATALOG.iter().map(|(id, _, _)| *id).collect();
+            let cleared = if allowed { agent_block::write_switches(&file, &[]) } else { agent_block::drop_switches(&file, &every) };
+            match cleared {
+                Ok(wrote) => changed |= wrote,
+                Err(_) => return "skipped: a rule file couldn't be written",
+            }
+        }
+    }
+    // A repository kept at the home folder makes its Cursor rule a user-level file: without a yes,
+    // it only loses lines.
+    let mut cursor = agent_block::cursor_personal_file(io);
+    if let Some(file) = cursor.as_ref().filter(|f| !allowed && rooted_at_home(io, f)) {
+        if link.still_current() {
+            // Loop's own lines (its Loop line, a taste line it asked for) are Loop's to take out.
+            let gone: Vec<&str> = agent_block::switches_in(file).unwrap_or_default().into_iter()
+                .filter(|id| !refs.contains(id) && *id != "loop" && *id != "taste")
+                .collect();
+            let _ = agent_block::drop_switches(file, &gone);
+        }
+        cursor = None;
+    }
+    if let Some(cursor) = cursor {
         if link.still_current() {
             // Cursor isn't offered Loop (REN-3045): its rule holds the page's set without the Loop line.
             let without_loop: Vec<&str> = refs.iter().copied().filter(|id| crate::loop_connect::offered("cursor") || *id != "loop").collect();
@@ -141,6 +205,51 @@ fn refresh(args: &[String], io: &mut Io) -> &'static str {
     let next = json!({ "issuer": account.issuer, "fetchedAt": impeccable_account::session::now() });
     let _ = impeccable_account::store::write_private(&cache_path(&account), next.to_string().as_bytes());
     if changed { "synced" } else { "unchanged" }
+}
+
+/// After a sign-out: Impeccable's lines out of every agent's user-level rule file (both of Codex's
+/// when an override sits beside `AGENTS.md`), out of `CLAUDE.md` and out of this repository's
+/// Cursor rule. A Loop line stays, word for word: it is Loop's, and `loop disconnect` takes it
+/// out. Returns each file it changed and each it couldn't, for logout to name.
+pub(crate) fn strip_on_logout(io: &Io) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let (mut changed, mut failed) = (Vec::new(), Vec::new());
+    let Ok(_connect) = crate::loop_connect::connect_guard(io) else {
+        return (changed, vec![(PathBuf::new(), "loop connect is running; log out again in a moment".into())]);
+    };
+    let mut files: Vec<PathBuf> = agent_block::user_rule_files(io).into_iter().map(|(_, f)| f).collect();
+    let codex = io.env.get("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(impeccable_context::util::homedir(&io.env)).join(".codex"));
+    files.push(codex.join("AGENTS.md"));
+    for root in crate::claude_session::config_dirs(io) {
+        files.push(root.join("CLAUDE.md"));
+    }
+    files.dedup();
+    let not_loop: Vec<&str> = agent_block::CATALOG.iter().map(|(id, _, _)| *id).filter(|id| *id != "loop").collect();
+    for file in files {
+        match agent_block::drop_switches(&file, &not_loop) {
+            Ok(true) => changed.push(file),
+            Ok(false) => {}
+            Err(e) => failed.push((file, e)),
+        }
+    }
+    // This repository's Cursor rule: its Loop line stays where Loop wrote one; a rule left with only
+    // its header goes.
+    if let Some(cursor) = agent_block::cursor_personal_file(io).filter(|f| f.exists()) {
+        match agent_block::drop_cursor(&cursor, &not_loop) {
+            Ok(true) => changed.push(cursor),
+            Ok(false) => {}
+            Err(e) => failed.push((cursor, e)),
+        }
+    }
+    (changed, failed)
+}
+
+/// Whether `file` sits in a repository whose root is the home folder.
+fn rooted_at_home(io: &Io, file: &std::path::Path) -> bool {
+    let home = PathBuf::from(impeccable_context::util::homedir(&io.env));
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // `<root>/.cursor/rules/impeccable.mdc`
+    file.ancestors().nth(3).is_some_and(|root| canon(root) == canon(&home))
 }
 
 /// How a harness receives its How we build lines: exactly one of these, never both
@@ -157,14 +266,12 @@ pub(crate) enum Source {
 /// session hook (`agent_lines::for_session`). `root` is the harness's config folder
 /// (`~/.claude` or `$CLAUDE_CONFIG_DIR` for Claude Code).
 ///
-/// Claude Code and Codex have a session hook of ours; every other harness is `Block`.
-/// Claude Code is `Hook` only while its user-level hook is in place and will run: a hook in one
-/// project is not enough, since the block can only go user-wide. Not while hooks are switched
-/// off, and not while opencode reads `~/.claude/CLAUDE.md` as its fallback (it does when its own
-/// global AGENTS.md is missing), since dropping the block there would leave opencode with none.
+/// Claude Code is strictly hook-only (never writes a block to `CLAUDE.md`). Codex uses its
+/// SessionStart hook once wired and trusted, else its `AGENTS.md` block; every other harness
+/// uses its own rule file (`opencode` gets its own `~/.config/opencode/AGENTS.md`).
 pub(crate) fn source(io: &Io, harness: &str, root: &std::path::Path) -> Source {
     let hook = match harness {
-        "claude" => claude_user_hook_runs(io, root),
+        "claude" => true,
         "codex" => codex_hook_runs(io, root),
         _ => false,
     };
@@ -187,36 +294,21 @@ pub(crate) fn claude_root(io: &Io) -> Option<PathBuf> {
     }
 }
 
-/// Whether a harness Loop isn't offered for also reads `harness`'s rule file at `root`: opencode with no global
-/// AGENTS.md of its own falls back to `~/.claude/CLAUDE.md` (Greptile on #1882). Loop's line stays out of such a file,
-/// full or nothing (REN-3045); Claude Code's session hook prints that one line instead (`agent_lines::for_session`).
-pub(crate) fn rule_read_by_unoffered(io: &Io, harness: &str, root: &std::path::Path) -> bool {
-    if harness != "claude" || crate::loop_connect::offered("opencode") {
-        return false;
-    }
-    let Some(home) = io.home() else { return false };
-    let opencode = io.env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config")).join("opencode");
-    opencode.is_dir() && !opencode.join("AGENTS.md").exists() && same_dir(root, &home.join(".claude"))
-}
-
-fn claude_user_hook_runs(io: &Io, root: &std::path::Path) -> bool {
-    if let Some(home) = io.home() {
-        let opencode = io.env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config")).join("opencode");
-        let falls_back = opencode.is_dir() && !opencode.join("AGENTS.md").exists();
-        if falls_back && same_dir(root, &home.join(".claude")) { return false; }
-    }
-    claude_user_hook_wired(io, root)
-}
-
-/// Claude Code's user-level session hook is ours, its launcher is there, and hooks aren't switched off.
-pub(crate) fn claude_user_hook_wired(io: &Io, root: &std::path::Path) -> bool {
+/// Claude Code's user-level skill SessionStart hook is in `<root>/settings.json` and its launcher exists.
+pub(crate) fn claude_user_skill_hook_wired(root: &std::path::Path) -> bool {
     use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, manifest_is_wired};
-    if impeccable_hook::hook_lib::truthy(io.env.get("IMPECCABLE_HOOK_DISABLED").map(String::as_str)) { return false; }
     let settings = root.join("settings.json");
     let target = HOOK_MANIFEST_TARGETS.iter().find(|t| t.provider == ".claude").unwrap();
     manifest_is_wired(&settings.to_string_lossy(), &(target.manifest)()) && user_launcher_exists(&settings)
+}
+
+/// Claude Code's user-level SessionStart hook (either our standalone `claude_session` hook or a
+/// user-scope skill hook) is wired with an existing launcher, and hooks aren't switched off.
+pub(crate) fn claude_user_hook_wired(io: &Io, root: &std::path::Path) -> bool {
+    if impeccable_hook::hook_lib::truthy(io.env.get("IMPECCABLE_HOOK_DISABLED").map(String::as_str)) {
+        return false;
+    }
+    crate::claude_session::wired(root) || claude_user_skill_hook_wired(root)
 }
 
 /// A command's first quoted word, unquoted: `'…'` with the shell's `'\''` for an apostrophe
@@ -237,11 +329,6 @@ pub(crate) fn first_quoted(command: &str) -> Option<String> {
     }
 }
 
-fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
-}
-
 /// The user-level hook is guarded on its launcher (`[ ! -f <launcher> ] || <launcher> hook`), so
 /// it runs only while that file is there. A project-relative command (`${CLAUDE_PROJECT_DIR}`)
 /// runs only in projects that have the skill, which is not every session.
@@ -251,7 +338,7 @@ fn user_launcher_exists(settings: &std::path::Path) -> bool {
         .flat_map(|e| e["hooks"].as_array().into_iter().flatten())
         .filter_map(|h| h["command"].as_str());
     for command in commands {
-        if command.contains("CLAUDE_PROJECT_DIR") { continue; }
+        if command.contains("CLAUDE_PROJECT_DIR") || command.starts_with("IMPECCABLE_HOOK_HARNESS=claude") { continue; }
         if first_quoted(command).is_some_and(|p| std::path::Path::new(&p).is_file()) { return true; }
     }
     false
@@ -277,6 +364,9 @@ mod tests {
         assert!(!super::keeps_loop_line("Gemini CLI", &connected(&["claude", "codex"])));
         assert!(super::keeps_loop_line("Claude Code", &connected(&["claude"])));
         assert!(!super::keeps_loop_line("Claude Code", &connected(&["antigravity"])));
+        assert_eq!(super::block_harness("Gemini CLI", true), "antigravity");
+        assert_eq!(super::block_harness("Gemini CLI", false), "gemini");
+        assert_eq!(super::block_harness("Codex", true), "codex");
     }
 
     // Catches (REN-2877, impeccable-lead) a `loop connect` undone in silence by the next refresh because the
@@ -292,13 +382,20 @@ mod tests {
     }
 }
 
-/// Whether some harness reading the rule file listed as `agent` is one Loop is offered for. GEMINI.md's readers
-/// (Gemini CLI, Antigravity) and Copilot's and opencode's aren't.
-fn loop_offered_in(agent: &str) -> bool {
+/// Whether the rule file listed as `agent` may hold the Loop line, the page's switch included. GEMINI.md's only Loop
+/// reader is Antigravity, so it may exactly while Antigravity is connected (`keeps`): Gemini CLI reads it too and has
+/// no Loop. Any other file may where its harness is offered Loop; Copilot's and opencode's aren't.
+fn loop_line_allowed(agent: &str, keeps: bool) -> bool {
     match agent {
-        "Gemini CLI" => crate::loop_connect::offered("antigravity"),
+        "Gemini CLI" => keeps,
         _ => crate::loop_connect::offered(rule_file_harness(agent)),
     }
+}
+
+/// The harness whose per-harness lines apply to `agent`'s rule file: `GEMINI.md` carries
+/// Antigravity's Loop line while Antigravity is connected.
+fn block_harness(agent: &str, keeps: bool) -> &'static str {
+    if agent == "Gemini CLI" && keeps { "antigravity" } else { rule_file_harness(agent) }
 }
 
 /// The harness whose rule file `agent_block::user_rule_files` names `agent`.

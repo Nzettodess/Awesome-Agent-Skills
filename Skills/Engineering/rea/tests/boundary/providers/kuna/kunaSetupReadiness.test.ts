@@ -34,7 +34,6 @@ test.each([
       REA_KUNA_COMMAND: command,
       REA_KUNA_CACHE_DIR: cachePath,
     });
-    // Readiness is runtime's admission; the cache is a health check beside it.
     expect(inspection.available).toBe(true);
     expect(inspection.checks[0]).toMatchObject({
       name: "installation",
@@ -75,7 +74,10 @@ test.each([
     host.doctorHealthy = cache === "ready";
     host.scopedDoctorHealthy = true;
 
-    const result = await runSetup(options(true), host);
+    const result = await runSetup(
+      { ...options(true), installSkill: true },
+      host,
+    );
 
     expect(result.status).toBe("ready");
     expect(result.doctor.availableProviders).toEqual(expected);

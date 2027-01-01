@@ -1,5 +1,7 @@
 """Tests for the `run` command and its supporting functions (resolve_run, discover_scripts)."""
 
+import json
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -7,8 +9,9 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from reverse_api.session import SessionManager
-from reverse_api.utils import discover_scripts, resolve_run
+from reverse_api.runs.clients import discover_scripts, resolve_run
+from reverse_api.runs.session import SessionManager
+from tests.fake_venv import ready_venv
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -165,14 +168,14 @@ class TestDiscoverScripts:
     """Test discover_scripts function."""
 
     def test_finds_py_files(self, scripts_dir, tmp_path):
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         names = [s.name for s in scripts]
         assert "api_client.py" in names
         assert "example_usage.py" in names
 
     def test_excludes_non_py(self, scripts_dir, tmp_path):
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         names = [s.name for s in scripts]
         assert "README.md" not in names
@@ -180,7 +183,7 @@ class TestDiscoverScripts:
 
     def test_excludes_init(self, scripts_dir, tmp_path):
         (scripts_dir / "__init__.py").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         names = [s.name for s in scripts]
         assert "__init__.py" not in names
@@ -189,25 +192,25 @@ class TestDiscoverScripts:
         venv = scripts_dir / ".venv"
         venv.mkdir()
         (venv / "some_script.py").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         for s in scripts:
             assert ".venv" not in str(s)
 
     def test_empty_dir_returns_empty(self, scripts_dir_empty, tmp_path):
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert scripts == []
 
     def test_nonexistent_dir_returns_empty(self, tmp_path):
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("doesnotexist999")
         assert scripts == []
 
     def test_sorted_by_name(self, scripts_dir, tmp_path):
         (scripts_dir / "zzz_last.py").write_text("")
         (scripts_dir / "aaa_first.py").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         names = [s.name for s in scripts]
         assert names == sorted(names)
@@ -222,7 +225,7 @@ class TestDiscoverScripts:
         assert scripts[0].name == "main.py"
 
     def test_single_script(self, scripts_dir_single, tmp_path):
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert len(scripts) == 1
         assert scripts[0].name == "api_client.py"
@@ -231,7 +234,7 @@ class TestDiscoverScripts:
         cache = scripts_dir / "__pycache__"
         cache.mkdir()
         (cache / "module.cpython-313.pyc").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         for s in scripts:
             assert "__pycache__" not in str(s)
@@ -244,6 +247,10 @@ class TestDiscoverScripts:
         with pytest.raises(ValueError, match="Invalid run_id"):
             discover_scripts("../../../etc")
 
+    def test_trailing_newline_in_run_id_raises(self):
+        with pytest.raises(ValueError, match="Invalid run_id"):
+            discover_scripts("abc123def456\n")
+
     def test_too_long_run_id_raises(self):
         with pytest.raises(ValueError, match="too long"):
             discover_scripts("a" * 65)
@@ -255,7 +262,7 @@ class TestDiscoverScripts:
             "api_client.rb", "api_client.c", "api_client.psm1",
         ]:
             (scripts_dir_empty / name).write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert len(scripts) == 10
 
@@ -263,7 +270,7 @@ class TestDiscoverScripts:
         (scripts_dir_empty / "api_client.c").write_text("")
         (scripts_dir_empty / "cJSON.c").write_text("")
         (scripts_dir_empty / "cJSON.h").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert [s.name for s in scripts] == ["api_client.c"]
 
@@ -273,7 +280,7 @@ class TestDiscoverScripts:
             sub = scripts_dir_empty / d
             sub.mkdir()
             (sub / "generated.cs").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert [s.name for s in scripts] == ["api_client.cs"]
 
@@ -292,7 +299,7 @@ class TestDiscoverScripts:
         (scripts_dir_empty / "pom.xml").write_text("")
         (scripts_dir_empty / "go.mod").write_text("")
         (scripts_dir_empty / "ApiClient.csproj").write_text("")
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456")
         assert [s.name for s in scripts] == ["api_client.java"]
 
@@ -319,13 +326,13 @@ class TestDiscoverScriptsRunMetadata:
         (fallback_dir / "api_client.py").write_text("print('fallback')")
 
         metadata = {"paths": {"script_path": "/nonexistent/path/api_client.py"}}
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("run1", run_metadata=metadata)
         assert len(scripts) == 1
 
     def test_falls_back_when_no_metadata(self, scripts_dir, tmp_path):
         """Works without run_metadata (backwards compatible)."""
-        with patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path):
+        with patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path):
             scripts = discover_scripts("abc123def456", run_metadata=None)
         assert len(scripts) >= 1
 
@@ -341,7 +348,7 @@ def cli_runner():
 
 @pytest.fixture
 def mock_cli_env(tmp_path, session_with_runs):
-    """Patch the module-level globals in cli.py for testing."""
+    """Patch the module-level globals of cli/run.py for testing."""
     scripts_dir = tmp_path / "scripts" / "abc123def456"
     scripts_dir.mkdir(parents=True)
     (scripts_dir / "api_client.py").write_text("import sys; print('args:', sys.argv[1:])")
@@ -357,9 +364,10 @@ def mock_cli_env(tmp_path, session_with_runs):
     scripts_dir3.mkdir(parents=True)
 
     patches = [
-        patch("reverse_api.cli.session_manager", session_with_runs),
-        patch("reverse_api.cli.config_manager", MagicMock(get=MagicMock(return_value=None))),
-        patch("reverse_api.utils.get_base_output_dir", return_value=tmp_path),
+        patch("reverse_api.runs.context.session_manager", session_with_runs),
+        patch("reverse_api.runs.context.config_manager", MagicMock(get=MagicMock(return_value=None))),
+        patch("reverse_api.runs.clients.get_base_output_dir", return_value=tmp_path),
+        patch("reverse_api.paths.get_base_output_dir", return_value=tmp_path),
     ]
     for p in patches:
         p.start()
@@ -420,6 +428,44 @@ class TestRunCommandLs:
             cli_runner.invoke(main, ["run", "abc123def456", "--ls"])
         mock_sub.assert_not_called()
 
+    def test_ls_tolerates_a_script_that_vanishes_after_discovery(self, cli_runner, mock_cli_env, monkeypatch):
+        from reverse_api.cli import main
+        from reverse_api.cli import run as run_command
+
+        tmp_path = mock_cli_env[0]
+        script = tmp_path / "scripts" / "abc123def456" / "api_client.py"
+        real_stat = Path.stat
+
+        def stat(self, *args, **kwargs):
+            if self == script:
+                raise FileNotFoundError(self)
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat)
+        with patch.object(run_command, "discover_scripts", return_value=[script]):
+            result = cli_runner.invoke(main, ["run", "abc123def456", "--ls"])
+
+        assert result.exit_code == 0, result.output
+        assert "api_client.py" in result.output
+
+
+def test_run_payload_keeps_a_vanished_script_without_stats(tmp_path, monkeypatch):
+    from reverse_api.output.payload import _build_run_payload
+
+    script = tmp_path / "api_client.py"
+    script.write_text("print('hello')\n")
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == script:
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    payload = _build_run_payload(identifier="run1", scripts=[script])
+
+    assert payload["scripts"] == [{"name": "api_client.py", "path": str(script), "size": None, "modified": None}]
+
 
 class TestRunCommandFileFlag:
     """Test --file flag."""
@@ -456,6 +502,43 @@ class TestRunCommandExecution:
         assert mock_sub.called
         call_args = mock_sub.call_args[0][0]
         assert "api_client.py" in str(call_args[1])
+
+    def test_python_script_runs_from_its_folder(self, cli_runner, mock_cli_env):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        script = tmp_path / "scripts" / "def789ghi012" / "api_client.py"
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_sub:
+            cli_runner.invoke(main, ["run", "def789ghi012"])
+        run_call = next(call for call in mock_sub.call_args_list if str(script) in call[0][0])
+        assert run_call.kwargs["cwd"] == str(script.parent)
+
+    def test_json_run_python_script_runs_from_its_folder(self, cli_runner, mock_cli_env):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        script = tmp_path / "scripts" / "def789ghi012" / "api_client.py"
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_sub:
+            cli_runner.invoke(main, ["run", "def789ghi012", "--json"])
+        run_call = next(call for call in mock_sub.call_args_list if str(script) in call[0][0])
+        assert run_call.kwargs["cwd"] == str(script.parent)
+
+
+    def test_json_run_reports_an_interrupt_as_a_result_event(self, cli_runner, mock_cli_env):
+        from reverse_api.cli import main
+
+        def run(cmd, **kwargs):
+            if "api_client.py" in str(cmd):
+                raise KeyboardInterrupt
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("subprocess.run", side_effect=run):
+            result = cli_runner.invoke(main, ["run", "def789ghi012", "--json-stream"])
+
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        assert events[-1]["event"] == "result"
+        assert events[-1]["status"] == "error"
+        assert events[-1]["error"] == "interrupted"
+        assert events[-1]["error_kind"] == "interrupted"
+        assert result.exit_code == 1
 
     def test_args_passthrough(self, cli_runner, mock_cli_env):
         from reverse_api.cli import main
@@ -539,15 +622,65 @@ class TestRunCommandSharedVenv:
         # Third call: script runs with venv python
         assert ".venv" in str(mock_sub.call_args_list[2][0][0][0])
 
+    @pytest.mark.parametrize("step", ["venv", "requirements"])
+    def test_pip_install_timeout(self, cli_runner, mock_cli_env, step):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        venv_dirs = []
+
+        def run(cmd, **kwargs):
+            if "venv" in cmd:
+                venv_dirs.append(Path(cmd[-1]))
+                venv_dirs[0].mkdir(parents=True)
+            elif "install" in cmd and ("-r" in cmd) == (step == "requirements"):
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        for script in tmp_path.rglob("*.py"):
+            (script.parent / "requirements.txt").write_text("httpx\n")
+        with patch("subprocess.run", side_effect=run):
+            result = cli_runner.invoke(main, ["run", "def789ghi012", "--json"])
+
+        payload = json.loads(result.stdout)
+        assert payload["error_kind"] == "network"
+        assert payload["error"] == f"{step}: pip install timed out after 300 seconds"
+        # An incomplete venv isn't kept for the next run
+        assert venv_dirs[0].exists() == (step == "requirements")
+
+    @pytest.mark.parametrize("step", ["venv", "requirements", "dependency"])
+    def test_pip_install_timeout_in_the_terminal(self, cli_runner, mock_cli_env, step):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        venv_dirs = []
+
+        def run(cmd, **kwargs):
+            if "venv" in cmd:
+                venv_dirs.append(Path(cmd[-1]))
+                venv_dirs[0].mkdir(parents=True)
+            elif "install" in cmd:
+                kind = "requirements" if "-r" in cmd else "venv" if cmd[-1] == "requests" else "dependency"
+                if kind == step:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+            elif step == "dependency":
+                return MagicMock(returncode=1, stdout="", stderr="ModuleNotFoundError: No module named 'httpx'")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        for script in tmp_path.rglob("*.py"):
+            (script.parent / "requirements.txt").write_text("httpx\n")
+        with patch("subprocess.run", side_effect=run):
+            result = cli_runner.invoke(main, ["run", "def789ghi012", "--auto-install"])
+
+        assert result.exit_code == 1
+        assert f"{step}: pip install timed out after 300 seconds" in result.output
+        # An incomplete venv isn't kept for the next run
+        assert venv_dirs[0].exists() == (step != "venv")
+
     def test_skips_venv_creation_when_exists(self, cli_runner, mock_cli_env):
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         # Pre-create shared venv
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
         ok = MagicMock(returncode=0, stdout="", stderr="")
         with patch("subprocess.run", return_value=ok) as mock_sub:
@@ -556,15 +689,40 @@ class TestRunCommandSharedVenv:
         # Only the script execution call — no venv create, no pip install
         assert mock_sub.call_count == 1
 
+    def test_recreates_an_incomplete_shared_venv(self, cli_runner, mock_cli_env):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        venv = tmp_path / ".venv"
+        (venv / "bin").mkdir(parents=True)  # creation was interrupted before python was written
+
+        ok = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("subprocess.run", return_value=ok) as mock_sub:
+            result = cli_runner.invoke(main, ["run", "def789ghi012"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_sub.call_count == 3
+        assert "venv" in mock_sub.call_args_list[0][0][0]
+
+    def test_recreates_an_incomplete_shared_venv_for_json_runs(self, cli_runner, mock_cli_env):
+        from reverse_api.cli import main
+        tmp_path = mock_cli_env[0]
+        venv = tmp_path / ".venv"
+        (venv / "bin").mkdir(parents=True)
+
+        ok = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("subprocess.run", return_value=ok) as mock_sub:
+            result = cli_runner.invoke(main, ["run", "def789ghi012", "--json"])
+
+        payload = json.loads(result.stdout)
+        assert payload["status"] == "ok", payload
+        assert "venv" in mock_sub.call_args_list[0][0][0]
+
     def test_installs_per_run_requirements(self, cli_runner, mock_cli_env):
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         # Pre-create shared venv
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
         req = tmp_path / "scripts" / "def789ghi012" / "requirements.txt"
         req.write_text("httpx>=0.25")
@@ -583,10 +741,7 @@ class TestRunCommandSharedVenv:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
         ok = MagicMock(returncode=0, stdout="", stderr="")
         with patch("subprocess.run", return_value=ok) as mock_sub:
@@ -603,10 +758,7 @@ class TestRunCommandImportRetry:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
         # 1st call: run with captured stderr fails, 2nd: pip install, 3rd: retry succeeds
         first_run = MagicMock(returncode=1, stderr="ModuleNotFoundError: No module named 'pandas'")
@@ -623,10 +775,7 @@ class TestRunCommandImportRetry:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
-        (venv / "bin" / "pip").write_text("#!/bin/sh")
+        ready_venv(venv)
 
         first_run = MagicMock(returncode=1, stderr="ModuleNotFoundError: No module named 'foo'")
         with patch("subprocess.run", side_effect=[first_run]):
@@ -639,9 +788,7 @@ class TestRunCommandImportRetry:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
+        ready_venv(venv, pip=False)
 
         first_run = MagicMock(returncode=1, stderr="TypeError: something else broke")
         with patch("subprocess.run", side_effect=[first_run]):
@@ -656,9 +803,7 @@ class TestRunCommandOutputMessages:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
+        ready_venv(venv, pip=False)
 
         with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")):
             result = cli_runner.invoke(main, ["run", "def789ghi012"])
@@ -672,9 +817,7 @@ class TestRunCommandOutputMessages:
         from reverse_api.cli import main
         tmp_path = mock_cli_env[0]
         venv = tmp_path / ".venv"
-        venv.mkdir()
-        (venv / "bin").mkdir()
-        (venv / "bin" / "python").write_text("#!/bin/sh")
+        ready_venv(venv, pip=False)
 
         with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")):
             result = cli_runner.invoke(main, ["run", "def789ghi012"])
@@ -696,41 +839,41 @@ class TestExtractMissingModule:
     """Test _extract_missing_module validation against crafted error messages."""
 
     def test_plain_module_name(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named 'requests'"
         assert _extract_missing_module(stderr) == "requests"
 
     def test_dotted_module_returns_top_level(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named 'bs4.element'"
         assert _extract_missing_module(stderr) == "bs4"
 
     def test_no_match_returns_none(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         assert _extract_missing_module("SyntaxError: invalid syntax") is None
 
     def test_pip_option_injection_rejected(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named '--index-url=https://evil.example'"
         assert _extract_missing_module(stderr) is None
 
     def test_spaces_rejected(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named '-q evil-package'"
         assert _extract_missing_module(stderr) is None
 
     def test_hyphen_rejected(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named 'evil-package'"
         assert _extract_missing_module(stderr) is None
 
     def test_too_long_rejected(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = f"ModuleNotFoundError: No module named '{'a' * 65}'"
         assert _extract_missing_module(stderr) is None
 
     def test_trailing_newline_rejected(self):
-        from reverse_api.cli import _extract_missing_module
+        from reverse_api.runs.scripts import missing_module as _extract_missing_module
         stderr = "ModuleNotFoundError: No module named 'requests\n'"
         assert _extract_missing_module(stderr) is None
 
@@ -743,61 +886,61 @@ class TestBuildScriptCommands:
     """Test per-language command dispatch for the run subcommand."""
 
     def test_javascript(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.js"
         steps, tool = build_script_commands(script)
         assert steps == [["node", str(script)]]
         assert tool == "node"
 
     def test_typescript(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.ts"
         steps, tool = build_script_commands(script, ("--flag",))
         assert steps == [["npx", "tsx", str(script), "--flag"]]
         assert tool == "npx"
 
     def test_go(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.go"
         steps, tool = build_script_commands(script)
         assert steps == [["go", "run", str(script)]]
         assert tool == "go"
 
     def test_java(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.java"
         steps, tool = build_script_commands(script)
         assert steps == [["mvn", "-q", "-f", "pom.xml", "compile", "exec:exec"]]
         assert tool == "mvn"
 
     def test_java_rejects_script_args(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         with pytest.raises(ValueError, match="not supported for Java"):
             build_script_commands(tmp_path / "api_client.java", ("--x",))
 
     def test_csharp_passes_args_after_separator(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.cs"
         steps, tool = build_script_commands(script, ("--x",))
         assert steps == [["dotnet", "run", "--project", str(tmp_path / "ApiClient.csproj"), "--", "--x"]]
         assert tool == "dotnet"
 
     def test_php(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.php"
         steps, tool = build_script_commands(script)
         assert steps == [["php", str(script)]]
         assert tool == "php"
 
     def test_ruby(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.rb"
         steps, tool = build_script_commands(script)
         assert steps == [["ruby", str(script)]]
         assert tool == "ruby"
 
     def test_c_compiles_then_runs_with_vendored_cjson(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.c"
         (tmp_path / "cJSON.c").write_text("")
         steps, tool = build_script_commands(script, ("--x",))
@@ -809,13 +952,13 @@ class TestBuildScriptCommands:
         assert tool == "cc"
 
     def test_c_without_cjson(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.c"
         steps, _ = build_script_commands(script)
         assert steps[0] == ["cc", str(script), "-lcurl", "-o", str(tmp_path / "api_client")]
 
     def test_powershell(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         script = tmp_path / "api_client.psm1"
         (tmp_path / "Example.ps1").write_text("", encoding="utf-8")
         steps, tool = build_script_commands(script)
@@ -824,7 +967,7 @@ class TestBuildScriptCommands:
         assert tool == "pwsh"
 
     def test_unsupported_extension_raises(self, tmp_path):
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         with pytest.raises(ValueError, match="unsupported script type"):
             build_script_commands(tmp_path / "api_client.xyz")
 
@@ -832,7 +975,7 @@ class TestBuildScriptCommands:
         """Relative script paths (from a relative output_dir) must become
         absolute in the argv: callers run with cwd=script.parent, which would
         otherwise re-anchor the relative path and fail to start."""
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         monkeypatch.chdir(tmp_path)
         d = Path("out") / "scripts" / "run1"
         d.mkdir(parents=True)
@@ -843,7 +986,7 @@ class TestBuildScriptCommands:
     def test_paths_with_spaces_stay_intact_in_argv(self, tmp_path):
         """argv lists are passed to subprocess without a shell, so spaced
         paths must survive as single arguments — no quoting layer involved."""
-        from reverse_api.utils import build_script_commands
+        from reverse_api.runs.clients import build_script_commands
         d = tmp_path / "my scripts"
         d.mkdir()
         script = d / "api_client.php"

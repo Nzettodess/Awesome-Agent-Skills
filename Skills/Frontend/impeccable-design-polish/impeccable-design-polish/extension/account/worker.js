@@ -5,18 +5,24 @@
 // server takes sign-ins, whether this browser is signed in, the email, the personas' names, how a walk's start went,
 // and how making or removing a persona went. A walk the person starts on their tab goes to the walks (walks/link.js)
 // as the server's block and the tab's id alone. The welcome page (welcome.js) may ask one thing: to open the side panel.
+import { checkNewer } from './update.js';
 import { BUILD } from '../shared/build.js';
-import { adopt, opensPanel } from '../walks/link.js';
-import { planned } from '../walks/control.js';
+import { HOST_ALARM, addSite, admit, agentName, removeSite } from '../walks/agent.js';
+import { adopt, agentJourneyToken, endAgentJourney, opensPanel, startAgentJourney } from '../walks/link.js';
+import { openTabPanel } from '../walks/toolbar.js';
+import { answersFrom, askJourney, askingJourney, continuesFrom, planned, withdrawJourney } from '../walks/control.js';
 import { current, ready } from '../walks/store.js';
 import { faceOf, isLive } from '../walks/view.js';
-import { PRODUCTION, issuerAllowed, randomText } from './flow.js';
+import { PRODUCTION, dialogOrigin, issuerAllowed, randomText } from './flow.js';
 import { PLAN_ID, appOf, createSession, idbStore } from './session.js';
-import { ALARM, checkIns } from './waiting.js';
+import { ALARM, answersFor, checkIns, continuesFor } from './waiting.js';
 import { liveState, serveLive } from './live/worker.js';
 import { serveLoop } from './live/loop.js';
+import OPTIONS from '../walks/persona-options.js';
 
 const POPUP = chrome.runtime.getURL('popup/');
+/** The ids the server's sign-in knows: the store's, and the one the manifest key pins for a copy loaded unpacked. */
+const OUR_IDS = ['bdkgmiklpdmaojlpflclinlofgjfpabf', 'apffhogljdpdafpcjokfkgbcmhldjmpi'];
 /** A development build (shared/build.js): only such a build may sign in to another server. */
 const UNPACKED = BUILD.devHosts;
 
@@ -33,8 +39,24 @@ const chosen = chrome.storage.local.get('accountServer').then(({ accountServer }
 }, () => undefined).then(() => session.recover()).catch(() => undefined);
 // Signed in with Impeccable Pro, the toolbar icon opens the side panel rather than the popup: from the worker's start,
 // by the server's word (`status`); out of its reach, by the sign-in kept on disk.
+// Signed-out installs make zero network calls on worker cold start (MV3 wakes workers on every tab/navigation event).
 // The worker's start is also a check-in for journeys an agent asked for (waiting.js).
-void chosen.then(() => status()).then((answer) => checkedIn(answer, { start: true })).catch(() => undefined);
+void chosen.then(async () => {
+  if (!(await session.signedIn().catch(() => false))) {
+    admit(false);
+    void agent.keep(false).catch(() => undefined);
+    return;
+  }
+  const answer = await status();
+  checkedIn(answer, { start: true });
+}).catch(() => undefined);
+
+const backoffKey = (at) => `meBackoff:${at}`;
+const meBackoffStore = {
+  async get(at) { return (await chrome.storage.session?.get(backoffKey(at)).catch(() => ({})))?.[backoffKey(at)] ?? null; },
+  async set(at, value) { await chrome.storage.session?.set({ [backoffKey(at)]: value }).catch(() => undefined); },
+  async clear(at) { await chrome.storage.session?.remove(backoffKey(at)).catch(() => undefined); },
+};
 
 const session = createSession({
   fetch: (...args) => fetch(...args),
@@ -42,17 +64,95 @@ const session = createSession({
   issuer: () => issuer,
   launch: (url) => chrome.identity.launchWebAuthFlow({ url, interactive: true }),
   redirectUri: chrome.identity.getRedirectURL('callback'),
+  backoff: meBackoffStore,
 });
 
-const agent = checkIns({ session, chrome, issuer: () => issuer });
+/**
+ * Journeys the person's own agent asked for, started with no question and no press on sites they always allow
+ * (waiting.js). Only where the agent's own line is on (shared/build.js `agent`): the store build holds it, as it holds
+ * the bridge, until REN-2053's Pro check. The list is the bridge's own (walks/agent.js `SITES_KEY`), exact origins.
+ */
+const SITES = 'agentSites';
+const alwaysSites = async () => {
+  const kept = (await chrome.storage.local.get(SITES).catch(() => ({})))[SITES];
+  return Array.isArray(kept) ? kept.filter((origin) => typeof origin === 'string') : [];
+};
+const auto = BUILD.agent ? {
+  // A walk under way would refuse a journey's hand-off (link.js `claim`); a waiting journey's own question in the side
+  // panel gives way to one, so it is no walk.
+  busy: async () => { await ready; return isLive(current()) && !askingJourney(); },
+  sites: alwaysSites,
+  allow: (origin) => addSite(origin),
+  /**
+   * `still()`: the check-in's word that this sign-in and server are still the ones it started under. A journey handed
+   * over but not walked here (a walk under way, a block it may not take, signed out or switched meanwhile) answers
+   * `refused`, which the check-in calls off and keeps calling off until the server hears.
+   */
+  async start(journey, still = () => true, once = null) {
+    const at = issuer;
+    // Taken before the server is asked to start it: a sign-out or a switch while that request is out (which ends agent
+    // journeys first, link.js `endAgentJourney`) leaves this start unwanted, though it arrives after.
+    const token = agentJourneyToken();
+    const live = () => issuer === at && still() && token === agentJourneyToken();
+    const started = await session.startWaiting(journey.id);
+    if (!started.ok) return started;
+    // Only a socket of the server that answered, as a walk of the person's own tab (`walk`).
+    const socket = socketOf(at);
+    if (!live() || !socket || typeof started.handoff?.socket !== 'string' || !started.handoff.socket.startsWith(`${socket}/api/outings/`)) return { ok: false, why: 'refused' };
+    const taken = await startAgentJourney(JSON.stringify(started.handoff), started.sees, live, once).catch(() => null);
+    return taken?.ok ? { ok: true } : { ok: false, why: 'refused' };
+  },
+  /**
+   * The side panel's site question, for a journey waiting on a site not always allowed yet (waiting.js): asked for the
+   * person's agent, whose list Always allow writes to. `left`: ms until it ends if Chrome hasn't begun it.
+   */
+  ask: (origin, left) => askJourney(origin, agentName(), left),
+  withdraw: withdrawJourney,
+} : null;
+const agent = checkIns({ session, chrome, issuer: () => issuer, auto });
+// A Yes/No standing on a journey may be answered where it was started (chat or the terminal): the first answer wins.
+// So may the person's word there that they signed in at the sign-in a walk is paused at: Continue, as in the panel.
+if (auto) {
+  answersFrom(answersFor({ session, chrome, issuer: () => issuer }));
+  continuesFrom(continuesFor({ session, chrome, issuer: () => issuer }));
+}
 const live = serveLive({ session, chosen, signIn: () => ANSWERS['sign-in']() });
 // Live via Loop (REN-2916): only where Loop is installed and the person's designer is bound. Why it stays quiet otherwise
 // is said by the pill in the page (REN-3110); a build that can switch servers also hears which Loop is installed.
 const loop = serveLoop({ session, chosen, issuer: () => issuer, live: () => liveState(session), start: live.start, notice: live.notice, probe: UNPACKED });
 // A build without these permissions has no such APIs: the rest of the worker (the detector, walks) still starts.
 chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === ALARM) void chosen.then(() => agent.checkIn()); });
-chrome.notifications?.onButtonClicked.addListener((notice, button) => { void chosen.then(() => agent.pressed(notice, button)).catch(() => undefined); });
-chrome.notifications?.onClicked.addListener((notice) => { void chosen.then(() => agent.pressed(notice)).catch(() => undefined); });
+// An agent's line to the CLI keeps this worker running, so a Pro that ended is heard of by re-checking periodically
+// (throttled to every 10 minutes instead of every 1-minute local host retry, and skipped entirely when signed out).
+const HOST_STATUS_EVERY_MS = 10 * 60_000;
+const hostStatusKey = (at = issuer) => `hostStatusAt:${at}`;
+let lastHostStatus = { at: null, ts: 0 };
+const readHostStatusAt = async (at) => {
+  if (lastHostStatus.at === at && lastHostStatus.ts > 0) return lastHostStatus.ts;
+  const saved = (await chrome.storage.session?.get(hostStatusKey(at)).catch(() => ({})))?.[hostStatusKey(at)];
+  const ts = Number.isFinite(saved) ? saved : 0;
+  lastHostStatus = { at, ts };
+  return ts;
+};
+const markHostStatusAt = async (at, ts) => {
+  lastHostStatus = { at, ts };
+  if (ts > 0) await chrome.storage.session?.set({ [hostStatusKey(at)]: ts }).catch(() => undefined);
+  else await chrome.storage.session?.remove(hostStatusKey(at)).catch(() => undefined);
+};
+if (!UNPACKED) chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name !== HOST_ALARM) return;
+  void chosen.then(async () => {
+    if (!(await session.signedIn().catch(() => false))) {
+      admit(false);
+      void agent.keep(false).catch(() => undefined);
+      return;
+    }
+    const at = issuer;
+    const prev = await readHostStatusAt(at);
+    if (Date.now() - prev < HOST_STATUS_EVERY_MS) return;
+    await status();
+  }).catch(() => undefined);
+});
 /** Signed in with Pro, by the server's word now: true, false, or null when it is not known (out of reach). */
 const proOf = (answer) => (answer.signedIn === false || answer.pro === false ? false : answer.signedIn === true && answer.pro === true ? true : null);
 /** A check-in for an `answer` that says signed in with Pro (waiting.js). */
@@ -60,27 +160,100 @@ const checkedIn = (answer, how) => { if (proOf(answer) === true) void agent.chec
 
 /** Whether the account signed in had Pro at the last clear answer: null signed out, or not known. */
 let hadPro = null;
+/** Whether a sign-out is under way, and the account in use by number: an answer from before either lets no agent in. */
+let leaving = false;
+let era = 0;
 /** What the popup is told of the account. */
 async function status() {
+  const from = era;
+  const at = issuer;
   const answer = await account();
   const signedIn = await session.signedIn().catch(() => false);
+  if (signedIn && issuer === at && from === era) void markHostStatusAt(at, Date.now());
   const pro = signedIn ? proOf(answer) : null;
   void agent.keep(signedIn ? pro : false).catch(() => undefined);
+  // The person's own agent over the CLI (walks/agent.js): only with Pro, and not while the server says sign-in is off.
+  if (!leaving && from === era) admit(!signedIn || (answer.available === false && !answer.undecided) ? false : pro);
   // Pro bought while signed in: its welcome page, as after a first sign-in with Pro (once, `welcomeSeen`).
   if (hadPro === false && pro === true) void welcome(answer);
   if (pro !== null || !signedIn) hadPro = pro;
   // A kept sign-in is said even while the server is out of reach, so it can still be signed out.
-  return answer.ok && answer.signedIn === undefined && signedIn ? { ...answer, signedIn } : answer;
+  const said = answer.ok && answer.signedIn === undefined && signedIn ? { ...answer, signedIn } : answer;
+  // Never held up by it: a slow answer is told on the next status, from where it was kept (Greptile on #1961).
+  const update = await Promise.race([newerOut().catch(() => null), new Promise((done) => { setTimeout(() => done(null), NEWER_WAIT_MS); })]);
+  return update ? { ...said, update } : said;
 }
+
+/**
+ * A newer version for a copy Chrome won't update (account/update.js): the store build loaded unpacked from the app's
+ * download, never a developer's build or a store install. Asked of the account server at most every six hours; the
+ * panel says it in one line.
+ */
+const NEWER_EVERY_MS = 6 * 60 * 60 * 1000;
+/** How long a status waits for the check before answering without it. */
+const NEWER_WAIT_MS = 1500;
+/**
+ * Kept in chrome.storage.local, per server, so a worker Chrome stopped and started again doesn't ask again within six
+ * hours; one check at a time, shared by every caller; an answer that didn't come keeps the last one (Greptile on #1961).
+ */
+const NEWER_KEY = 'updateCheck';
+let checking = null;
+function newerOut() {
+  if (UNPACKED) return Promise.resolve(null);
+  checking ??= (async () => {
+    try {
+      const self = await Promise.resolve(chrome.management?.getSelf?.()).catch(() => null);
+      if (self?.installType !== 'development') return null;
+      const at = issuer;
+      return await checkNewer({
+        issuer: at,
+        site: siteOf(at),
+        version: chrome.runtime.getManifest().version,
+        every: NEWER_EVERY_MS,
+        read: async () => (await chrome.storage.local.get(NEWER_KEY))[NEWER_KEY],
+        write: (entry) => chrome.storage.local.set({ [NEWER_KEY]: entry }),
+      });
+    } finally {
+      checking = null;
+    }
+  })();
+  return checking;
+}
+
+const noAppKey = (at = issuer) => `noApp:${at}`;
+const clearNoApp = (at = issuer) => chrome.storage.local.remove(noAppKey(at)).catch(() => undefined);
 
 async function account() {
   await chosen;
   session.retry();
-  const server = UNPACKED ? { server: issuer, unpacked: true } : {};
-  if (!(await session.available())) return { ok: true, available: false, ...server };
-  if (!(await session.signedIn())) return { ok: true, available: true, signedIn: false, ...server };
+  const at = issuer;
+  const from = era;
+  const server = UNPACKED ? { server: at, unpacked: true } : {};
+  // `undecided`: the server was not heard in time, so sign-in is not known to be off, and the panel asks again.
+  const offered = await session.available();
+  if (offered !== true) return { ok: true, available: false, ...(offered === null ? { undecided: true } : {}), ...server };
+  const same = () => !leaving && issuer === at && from === era;
+  if (!(await session.signedIn())) {
+    if (same()) await clearNoApp(at);
+    return { ok: true, available: true, signedIn: false, ...((await session.reviewerOffered()) ? { reviewer: true } : {}), ...server };
+  }
   const me = await session.me();
-  return me ? { ok: true, available: true, signedIn: true, email: me.email, pro: me.pro, ...(me.planLine ? { planLine: me.planLine } : {}), ...server } : { ok: true, available: true, signedIn: await session.signedIn(), ...server };
+  if (me) {
+    if (same()) {
+      if (me.noApp) await chrome.storage.local.set({ [noAppKey(at)]: true }).catch(() => undefined);
+      else await clearNoApp(at);
+    }
+    return { ok: true, available: true, signedIn: true, email: me.email, pro: me.pro, ...(me.planLine ? { planLine: me.planLine } : {}), ...(me.noApp ? { noApp: true } : {}), ...server };
+  }
+  const signedIn = await session.signedIn();
+  if (!signedIn) {
+    if (same()) await clearNoApp(at);
+    return { ok: true, available: true, signedIn: false, ...server };
+  }
+  // /me couldn't be read while still signed in (e.g., a temporary 5xx): keep the last confirmed reviewer state for this
+  // server so the panel doesn't bring back clickable app links until a fresh read or account change (Greptile on #2014).
+  const keptNoApp = same() && (await chrome.storage.local.get(noAppKey(at)).catch(() => ({})))[noAppKey(at)] === true;
+  return { ok: true, available: true, signedIn: true, ...(keptNoApp ? { noApp: true } : {}), ...server };
 }
 
 /** The website paired with the account server `at`: a fixed pair, as walks/handoff.js holds it too. */
@@ -92,16 +265,16 @@ function siteOf(at) {
 /** The socket's origin for a walk the account server `at` starts: its website's, over a socket. */
 const socketOf = (at) => siteOf(at)?.replace(/^http/, 'ws') ?? null;
 
-/** After the first sign-in with Impeccable Pro, its welcome page, on the website of the server signed in to; once (`welcomeSeen`). */
+/** After the first sign-in with Impeccable Pro, its welcome page, on the app host paired with the server signed in to; once (`welcomeSeen`). */
 async function welcome(answer) {
-  const site = answer.signedIn === true && answer.pro !== false ? siteOf(issuer) : null;
-  if (!site || (await chrome.storage.local.get('welcomeSeen').catch(() => ({}))).welcomeSeen) return answer;
+  const app = answer.signedIn === true && answer.pro !== false && siteOf(issuer) ? dialogOrigin(issuer) : null;
+  if (!app || (await chrome.storage.local.get('welcomeSeen').catch(() => ({}))).welcomeSeen) return answer;
   await chrome.storage.local.set({ welcomeSeen: true }).catch(() => undefined);
-  void chrome.tabs.create({ url: `${site}/pro/welcome`, active: true }).catch(() => undefined);
+  void chrome.tabs.create({ url: `${app}/pro/welcome`, active: true }).catch(() => undefined);
   return answer;
 }
-/** The welcome page's button (welcome.js) opens the panel as our outing page's does: on the website signed in to alone. */
-const isWelcomePage = (url) => { try { const at = new URL(url); return at.origin === siteOf(issuer) && /^\/pro\/welcome\/?$/.test(at.pathname); } catch { return false; } };
+/** The welcome page's button (welcome.js) opens the panel as our outing page's does: on the server's app host (or legacy site) alone. */
+const isWelcomePage = (url) => { try { const at = new URL(url); return (at.origin === dialogOrigin(issuer) || at.origin === siteOf(issuer)) && /^\/pro\/welcome\/?$/.test(at.pathname); } catch { return false; } };
 opensPanel(isWelcomePage);
 
 /** The presets' ids, as popup/words.js lists them (that file is the popup's alone): the server holds each one's card. */
@@ -139,10 +312,12 @@ async function plan(message) {
 /** Who walks, as the side panel picked them: a name, and the face sheet when there is one (session.js `faceOf`, a `data:` picture). */
 const walkerOf = (who) => (typeof who?.name === 'string' && who.name ? { name: who.name.slice(0, 120), face: faceOf(who.face) } : null);
 
+/** The side panel's word for a device, as the server names it (../walks/persona-options.json). */
+const serverDevice = (word) => OPTIONS.aliases[word] ?? word;
 /** The width the side panel picked, as the server names it (walks/driver.js `DEVICES`); none is the tab as it is. */
-const SERVER_DEVICE = { phone: 'mobile', tablet: 'tablet' };
+const SERVER_DEVICE = Object.fromEntries(['phone', 'tablet'].map((word) => [word, serverDevice(word)]));
 /** A persona's own device, as the server names it: a computer is said too, where a walk's width leaves it out. */
-const MAKE_DEVICE = { desktop: 'desktop', ...SERVER_DEVICE };
+const MAKE_DEVICE = { desktop: serverDevice('desktop'), ...SERVER_DEVICE };
 
 /**
  * Whether the server in use takes a walk's width (`widths` on /me), an app persona's app (`ownApp`), or a new persona's
@@ -242,18 +417,27 @@ const ANSWERS = {
   create,
   personas,
   async apps() { const apps = await session.apps(); return apps ? { ok: true, apps } : { ok: false, why: 'apps' }; },
-  async journeys() { const journeys = await session.journeys(); return journeys ? { ok: true, journeys } : { ok: false, why: (await session.signedIn().catch(() => true)) ? 'journeys' : 'signed-out' }; },
+  async journeys({ id }) { const journeys = await session.journeys({ id }); return journeys ? { ok: true, journeys } : { ok: false, why: (await session.signedIn().catch(() => true)) ? 'journeys' : 'signed-out' }; },
   plan,
   async remove({ slug }) { return session.removePersona(slug); },
   walk,
   status,
   // `connected`: the side panel says "You're connected" once, even when the sign-in started in the popup, which the sign-in window closes.
-  async 'sign-in'() {
+  // `reviewer`: the store reviewer's sign-in, from Options' own link (the server shows its form only while switched on).
+  async 'sign-in'({ reviewer } = {}) {
+    const at = issuer;
     // Any channel to Loop was proved for the account before: it goes, and none opens until this one is settled.
     const resume = loop?.accountChanging();
     let done;
-    try { done = await session.signIn(); } finally { resume?.(); }
-    if (!done.ok) return { ok: false, why: done.why };
+    try { done = await session.signIn({ reviewer: reviewer === true }); } finally { resume?.(); }
+    if (!done.ok) {
+      console.warn(`Impeccable: sign-in didn't finish (${done.why}) for ${chrome.runtime.id}`);
+      // A copy with an id of its own (a store package loaded unpacked, which drops the key) is one no server lets in.
+      return { ok: false, why: OUR_IDS.includes(chrome.runtime.id) ? done.why : 'copy' };
+    }
+    era += 1;
+    await clearNoApp(at);
+    await markHostStatusAt(at, 0);
     const answer = await status().then(checkedIn).then(welcome);
     if (answer.signedIn === true && answer.pro !== false) await Promise.resolve(chrome.storage.session?.set({ connected: true })).catch(() => undefined);
     return answer;
@@ -266,18 +450,48 @@ const ANSWERS = {
     return { ok: true };
   },
   async 'sign-out'() {
-    const resume = loop?.accountChanging();
+    const at = issuer;
+    // Before anything waits, every check-in and press still under way is no longer wanted (`forget` moves its generation
+    // at once), then a journey their agent started ends: theirs alone (REN-3189, cross-model read).
+    // Check-ins and presses stay off until the whole sign-out has finished, tokens included (cross-model read).
+    // At once, before anything waits: an agent using this browser stops with the account.
+    leaving = true;
+    admit(false);
+    let finished;
+    const forgetting = agent.forget(new Promise((done) => { finished = done; }));
     try {
-      await chrome.storage.local.remove('appForSite').catch(() => undefined); await session.signOut(); await agent.forget(); await chrome.storage.session.set({ personaCreate: null });
-    } finally { resume?.(); }
+      await endAgentJourney().catch(() => undefined);
+      const resume = loop?.accountChanging();
+      try {
+        await chrome.storage.local.remove('appForSite').catch(() => undefined); await clearNoApp(at); await markHostStatusAt(at, 0); await session.signOut(); await forgetting; await chrome.storage.session.set({ personaCreate: null });
+      } finally { resume?.(); }
+    } finally { leaving = false; era += 1; finished(); }
     return status();
+  },
+  /** Options' Remove on a site the person's agent may always use: through the list's one writer (walks/agent.js `removeSite`). */
+  async 'forget-site'({ origin }) {
+    if (typeof origin !== 'string') return { ok: false };
+    await removeSite(origin);
+    return { ok: true };
   },
   async server({ server }) {
     if (!issuerAllowed(server, UNPACKED)) return { ok: false, why: 'server' };
-    if (server !== issuer) { hadPro = null; await agent.forget(); await chrome.storage.local.remove('appForSite').catch(() => undefined); }
-    const resume = loop?.accountChanging();
-    issuer = server;
-    try { await chrome.storage.local.set({ accountServer: server }); } finally { resume?.(); }
+    // The new server takes effect at once: a sign-in that lands while the old server's state is cleared uses it.
+    const moved = server !== issuer;
+    // A journey their agent started belongs to the server it came from: check-ins under way are let go at once, and it
+    // ends before the switch (REN-3189, cross-model read).
+    let finished = () => {};
+    const forgetting = moved ? agent.forget(new Promise((done) => { finished = done; })) : null;
+    try {
+      if (moved) await endAgentJourney().catch(() => undefined);
+      const resume = loop?.accountChanging();
+      issuer = server;
+      if (moved) era += 1;
+      try {
+        await chrome.storage.local.set({ accountServer: server });
+        if (moved) { hadPro = null; await markHostStatusAt(server, 0); await forgetting; await chrome.storage.local.remove('appForSite').catch(() => undefined); }
+      } finally { resume?.(); }
+    } finally { finished(); }
     return status().then(checkedIn);
   },
 };
@@ -288,11 +502,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (!Object.hasOwn(ANSWERS, message.account)) { respond({ ok: false, why: 'unknown' }); return false; }
   // At once, while Chrome still counts the popup's click: whether the side panel opened is said in the answer.
   if (message.account === 'walk' && Number.isInteger(message.tabId)) {
-    const panel = chrome.sidePanel.open({ tabId: message.tabId }).then(() => true, () => false);
+    const panel = openTabPanel(message.tabId);
     void chosen.then(() => walk(message, panel)).then(respond, () => respond({ ok: false, why: 'failed' }));
     return true;
   }
   // Every answer is for the server chosen, once it is known: a worker Chrome just started reads it first.
-  void chosen.then(() => ANSWERS[message.account](message)).then(respond, () => respond({ ok: false, why: 'failed' }));
+  void chosen.then(() => ANSWERS[message.account](message)).then(respond, (error) => {
+    console.warn(`Impeccable: ${message.account} failed`, error);
+    respond({ ok: false, why: 'failed' });
+  });
   return true;
 });

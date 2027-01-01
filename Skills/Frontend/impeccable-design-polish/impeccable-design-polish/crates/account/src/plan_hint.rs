@@ -79,18 +79,47 @@ fn cached(account: &Account) -> Option<(&'static str, bool)> {
     Some((word, now() < until.parse::<u64>().ok()?))
 }
 
+/// Whether the cached plan for the current sign-in names a paid Pro/Team plan.
+/// Uses `read_private` so symlinks are never followed. Cleared under the sign-in
+/// lock on sign-in and sign-out and overwritten with `free` on downgrade.
+pub(crate) fn is_pro(account: &Account) -> bool {
+    let Some(bytes) = crate::store::read_private(&account.dir().join(FILE)).ok().flatten() else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Some((word, _until)) = s.trim().split_once(' ') else {
+        return false;
+    };
+    matches!(word, "pro" | "team")
+}
+
 /// `pro` or `team` for `context`'s `PLAN:` line, from files alone: a current copy that
 /// names a paid plan, a recorded sign-in, and sign-in offered. Free, signed out, a lapsed
 /// or unreadable copy, or sign-in closed is `None`. The offer is asked last, so a boot
 /// with no paid plan on file never starts its background read.
 pub fn at_boot(io: &Io) -> Option<&'static str> {
+    paid_on_file(io, true, crate::sign_in_offered_at_boot)
+}
+
+/// For `--help`, `help` and the CLI's near-miss answer: the last plan this sign-in was told,
+/// even past its day, while sign-in was last known open, so a machine signed in days ago still
+/// finds its commands. Files only, never waiting on the service. A lapsed offer copy starts its
+/// background read here and the caller starts `plan-refresh` ([`claim_refresh`]), so a lapsed
+/// plan drops out from the next run on; the service still answers every paid command itself.
+pub fn last_known(io: &Io) -> Option<&'static str> {
+    paid_on_file(io, false, crate::sign_in_offer::offered_last_known)
+}
+
+fn paid_on_file(io: &Io, current: bool, offered: fn(&Io) -> bool) -> Option<&'static str> {
     let account = Account::from_env(&io.env).ok()?;
     let word = match cached(&account)? {
-        (word @ ("pro" | "team"), true) => word,
+        (word @ ("pro" | "team"), fresh) if fresh || !current => word,
         _ => return None,
     };
     let signed_in = Store::new(&account).state().is_some_and(|s| s.signed_in);
-    (signed_in && crate::sign_in_offered_at_boot(io)).then_some(word)
+    (signed_in && offered(io)).then_some(word)
 }
 
 /// Credential-free gate for the detached `plan-refresh`: a recorded sign-in whose copy is
@@ -120,8 +149,18 @@ pub fn run_refresh(_args: &[String], io: &mut Io) -> i32 {
     let wait = std::time::Duration::from_secs(3);
     let Ok(account) = Account::from_env(&io.env) else { return 1 };
     let login = Store::new(&account).state().filter(|s| s.signed_in).map(|s| s.login);
-    let read = crate::session::Session::load_for_upload_waiting(&account, wait)
-        .is_some_and(|mut session| crate::session::entitlement(&mut session).is_ok());
+    let read = crate::session::Session::load_for_upload_waiting(&account, wait).is_some_and(
+        |mut session| {
+            let session_login = session.state.login;
+            match crate::session::entitlement(&mut session) {
+                Ok(entitlement) => {
+                    crate::pro::settle(&account, session_login, entitlement.pro);
+                    true
+                }
+                Err(_) => false,
+            }
+        },
+    );
     if let (false, Some(login)) = (read, login) {
         // Only over a missing or lapsed copy: an answer another read kept while this one
         // waited stands.
@@ -146,7 +185,7 @@ mod tests {
 
     /// Sign-in open on file, so the offer costs no read.
     fn offer(account: &Account, open: bool) {
-        std::fs::write(account.dir().join("sign-in-offered"), format!("{} 99999999999\n", u8::from(open))).unwrap();
+        std::fs::write(account.dir().join("sign-in-open"), format!("{} 99999999999\n", u8::from(open))).unwrap();
     }
 
     #[test]

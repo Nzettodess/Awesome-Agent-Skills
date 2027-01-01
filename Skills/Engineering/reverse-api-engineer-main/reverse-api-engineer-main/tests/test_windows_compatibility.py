@@ -5,17 +5,18 @@ import io
 import json
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from reverse_api.cli import run as run_command
 from reverse_api.config import ConfigManager
-from reverse_api.messages import MessageStore
-from reverse_api.opencode_engineer import OpenCodeEngineer
+from reverse_api.engines.messages import MessageStore
+from reverse_api.engines.opencode.engineer import OpenCodeEngineer
 from reverse_api.prompts import load
-from reverse_api.session import SessionManager
-from reverse_api.utils import OUTPUT_LANGUAGE_EXTENSIONS, extract_domain_from_har
+from reverse_api.runs import context
+from reverse_api.runs.clients import OUTPUT_LANGUAGE_EXTENSIONS
+from reverse_api.runs.session import SessionManager
 
 UNICODE_TEXT = "guidelines — 中文 café 🐍"
 
@@ -87,19 +88,6 @@ def test_unicode_persistence_under_legacy_locale(tmp_path, legacy_locale, encodi
     assert [m["content"] for m in store.load()] == [UNICODE_TEXT, UNICODE_TEXT]
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
-def test_har_unicode_and_windows_bom(tmp_path, legacy_locale, encoding):
-    har = tmp_path / "recording.har"
-    har.write_text(
-        json.dumps(
-            {"log": {"entries": [{"request": {"url": "https://example.com/中文"}, "response": {"content": {"text": UNICODE_TEXT}}}]}},
-            ensure_ascii=False,
-        ),
-        encoding=encoding,
-    )
-    assert extract_domain_from_har(har) == "example.com"
-
-
 def test_invalid_utf8_config_and_history_recover(tmp_path):
     path = tmp_path / "broken.json"
     path.write_bytes(b"\xff")
@@ -116,34 +104,8 @@ def test_corrupt_message_record_preserves_surrounding_history(tmp_path):
     assert [message["content"] for message in store.load()] == ["中文", "🐍"]
 
 
-@pytest.mark.parametrize(
-    ("platform", "env", "relative"),
-    [
-        ("win32", "LOCALAPPDATA", "Google/Chrome/User Data"),
-        ("linux", "XDG_CONFIG_HOME", "google-chrome"),
-        ("linux", "CHROME_CONFIG_HOME", "google-chrome"),
-        ("darwin", None, "Library/Application Support/Google/Chrome"),
-    ],
-)
-def test_chrome_profile_discovery(tmp_path, monkeypatch, platform, env, relative):
-    pytest.importorskip("playwright")
-    from reverse_api import browser
-
-    for key in ("LOCALAPPDATA", "XDG_CONFIG_HOME", "CHROME_CONFIG_HOME"):
-        monkeypatch.delenv(key, raising=False)
-    root = tmp_path / "User Name 中文"
-    profile = root / relative
-    profile.mkdir(parents=True)
-    if env:
-        monkeypatch.setenv(env, str(root))
-    with patch.object(Path, "home", return_value=root), patch.object(browser.sys, "platform", platform):
-        assert browser.get_chrome_profile_dir() == profile
-        profile.rmdir()
-        assert browser.get_chrome_profile_dir() is None
-
-
 def test_node_diagnostic_probe_decodes_utf8_under_gbk(monkeypatch):
-    from reverse_api.agent_browser import _probe_help_argv
+    from reverse_api.browser.agentbrowser import _probe_help_argv
 
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
     error = _probe_help_argv([sys.executable, "-c", "import sys; sys.stderr.buffer.write('中文 — 🐍'.encode('utf-8')); sys.exit(1)"])
@@ -157,7 +119,7 @@ def test_run_json_real_unicode_output(tmp_path, monkeypatch, language):
 
     from click.testing import CliRunner
 
-    from reverse_api import cli
+    from reverse_api.cli import commands as cli
 
     output_dir = tmp_path / "User Name 中文"
     scripts = output_dir / "scripts" / "unicode-run"
@@ -185,8 +147,8 @@ def test_run_json_real_unicode_output(tmp_path, monkeypatch, language):
     config.set("output_dir", str(output_dir))
     session = SessionManager(tmp_path / "history.json")
     session.add_run("unicode-run", "unicode output", paths={"script_path": str(script)})
-    monkeypatch.setattr(cli, "config_manager", config)
-    monkeypatch.setattr(cli, "session_manager", session)
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(context, "session_manager", session)
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
     # Configuring the parent decoder alone would still leave the child using GBK.
     monkeypatch.setenv("PYTHONIOENCODING", "gbk")
@@ -204,7 +166,7 @@ def test_interactive_dependency_retry_preserves_unicode(tmp_path, monkeypatch):
 
     from click.testing import CliRunner
 
-    from reverse_api import cli
+    from reverse_api.cli import commands as cli
 
     scripts = tmp_path / "scripts" / "retry-run"
     scripts.mkdir(parents=True)
@@ -215,13 +177,15 @@ def test_interactive_dependency_retry_preserves_unicode(tmp_path, monkeypatch):
     config.set("output_dir", str(tmp_path))
     session = SessionManager(tmp_path / "history.json")
     session.add_run("retry-run", "retry output", paths={"script_path": str(script)})
-    monkeypatch.setattr(cli, "config_manager", config)
-    monkeypatch.setattr(cli, "session_manager", session)
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(context, "session_manager", session)
     monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
     real_run = subprocess.run
     executions = []
 
     def run_with_local_install(cmd, **kwargs):
+        if "ensurepip" in cmd:  # the venv has no pip
+            return subprocess.CompletedProcess(cmd, 0)
         if "install" in cmd:
             assert cmd[-1] == "rae_locale_dep"
             (scripts / "rae_locale_dep.py").write_text("", encoding="utf-8")
@@ -238,31 +202,32 @@ def test_interactive_dependency_retry_preserves_unicode(tmp_path, monkeypatch):
 
 
 def test_windows_probe_resolves_cmd_launcher(monkeypatch):
-    from reverse_api import agent_browser
+    from reverse_api.browser import agentbrowser as agent_browser
 
     launcher = r"C:\Program Files\nodejs\npx.cmd"
     monkeypatch.setattr(agent_browser.shutil, "which", lambda _: launcher)
-    with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as run:
-        run.return_value.returncode = 0
+    with patch.object(sys, "platform", "win32"), patch.object(subprocess, "Popen") as popen:
+        process = popen.return_value.__enter__.return_value
+        process.communicate.return_value, process.returncode = ("usage", ""), 0
+        process.poll.return_value = 0
         assert agent_browser._probe_help_argv(["npx", "-y", "agent-browser@0"]) is None
-    assert run.call_args.args[0] == [launcher, "-y", "agent-browser@0", "--help"]
-    assert not run.call_args.kwargs.get("shell", False)
+    assert popen.call_args.args[0] == [launcher, "-y", "agent-browser@0", "--help"]
+    assert not popen.call_args.kwargs.get("shell", False)
 
 
 @pytest.mark.parametrize("machine", [False, True])
 def test_windows_script_run_resolves_cmd_launcher(tmp_path, monkeypatch, machine):
-    from reverse_api import cli
 
     launcher = r"C:\Program Files\nodejs\npx.cmd"
     script = tmp_path / "api_client.ts"
     script.touch()
     monkeypatch.setattr("shutil.which", lambda _: launcher)
-    monkeypatch.setattr(cli, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
-    monkeypatch.setattr(cli, "discover_scripts", lambda *args, **kwargs: [script])
+    monkeypatch.setattr(run_command, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
+    monkeypatch.setattr(run_command, "discover_scripts", lambda *args, **kwargs: [script])
     with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as run:
         run.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
         if machine:
-            payload = cli._run_script_machine_payload(
+            payload = run_command._run_script_machine_payload(
                 identifier="test",
                 script_args=(),
                 file_name=None,
@@ -273,7 +238,7 @@ def test_windows_script_run_resolves_cmd_launcher(tmp_path, monkeypatch, machine
             assert payload["status"] == "ok"
         else:
             with pytest.raises(SystemExit) as exit_info:
-                cli._run_non_python_script(script, ())
+                run_command._run_non_python_script(script, ())
             assert exit_info.value.code == 0
     assert run.call_args.args[0][0] == launcher
     assert not run.call_args.kwargs.get("shell", False)
@@ -281,7 +246,7 @@ def test_windows_script_run_resolves_cmd_launcher(tmp_path, monkeypatch, machine
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows CreateProcess and PATHEXT")
 def test_native_windows_cmd_probe(tmp_path, monkeypatch):
-    from reverse_api.agent_browser import _probe_help_argv
+    from reverse_api.browser.agentbrowser import _probe_help_argv
 
     launcher = tmp_path / "probe.cmd"
     launcher.write_bytes(b"@echo off\r\necho help\r\nexit /b 0\r\n")
@@ -293,16 +258,15 @@ def test_native_windows_cmd_probe(tmp_path, monkeypatch):
 def test_windows_batch_rejection_is_configuration_error(tmp_path, monkeypatch, machine):
     import click
 
-    from reverse_api import cli
 
     script = tmp_path / "api_client.ts"
     script.touch()
     monkeypatch.setattr("shutil.which", lambda _: "custom.cmd")
-    monkeypatch.setattr(cli, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
-    monkeypatch.setattr(cli, "discover_scripts", lambda *args, **kwargs: [script])
+    monkeypatch.setattr(run_command, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
+    monkeypatch.setattr(run_command, "discover_scripts", lambda *args, **kwargs: [script])
     with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as run:
         if machine:
-            payload = cli._run_script_machine_payload(
+            payload = run_command._run_script_machine_payload(
                 identifier="test", script_args=("a&b",), file_name=None,
                 list_scripts=False, auto_install=False, emit_event=lambda *a, **kw: None,
             )
@@ -310,14 +274,13 @@ def test_windows_batch_rejection_is_configuration_error(tmp_path, monkeypatch, m
             assert "Cannot safely" in payload["error"]
         else:
             with pytest.raises(click.ClickException, match="Cannot safely"):
-                cli._run_non_python_script(script, ("a&b",))
+                run_command._run_non_python_script(script, ("a&b",))
         run.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows batch execution")
 @pytest.mark.parametrize("machine", [False, True])
 def test_windows_maven_uses_relative_pom_in_special_directory(tmp_path, monkeypatch, machine):
-    from reverse_api import cli
 
     project = tmp_path / "dev (ops) %PATH% !name! & 中文"
     project.mkdir()
@@ -332,10 +295,10 @@ def test_windows_maven_uses_relative_pom_in_special_directory(tmp_path, monkeypa
         b'if not "%~3"=="pom.xml" exit /b 99\r\necho relative-pom-ok\r\nexit /b 0\r\n'
     )
     monkeypatch.setattr("shutil.which", lambda command: str(launcher) if command == "mvn" else None)
-    monkeypatch.setattr(cli, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
-    monkeypatch.setattr(cli, "discover_scripts", lambda *args, **kwargs: [script])
+    monkeypatch.setattr(run_command, "resolve_run", lambda *args, **kwargs: {"run_id": "test"})
+    monkeypatch.setattr(run_command, "discover_scripts", lambda *args, **kwargs: [script])
     if machine:
-        payload = cli._run_script_machine_payload(
+        payload = run_command._run_script_machine_payload(
             identifier="test", script_args=(), file_name=None,
             list_scripts=False, auto_install=False, emit_event=lambda *a, **kw: None,
         )
@@ -343,5 +306,5 @@ def test_windows_maven_uses_relative_pom_in_special_directory(tmp_path, monkeypa
         assert payload["stdout"].strip() == "relative-pom-ok"
     else:
         with pytest.raises(SystemExit) as exit_info:
-            cli._run_non_python_script(script, ())
+            run_command._run_non_python_script(script, ())
         assert exit_info.value.code == 0

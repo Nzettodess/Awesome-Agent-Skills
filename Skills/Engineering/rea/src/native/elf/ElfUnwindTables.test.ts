@@ -19,10 +19,10 @@ import {
   elfUnwindFixture,
   elfUnwindSectionlessFixture,
 } from "./ElfUnwindTables.fixture.js";
+import { elfSectionTableFixture } from "./ElfSectionTable.fixture.js";
 import type { ByteSource } from "../../domain/byteSource.js";
 import { bufferByteSource } from "../../domain/byteSource.js";
 
-// Pass-through spies that count how often symbol names are scanned and decoded.
 const stringTable = vi.hoisted(() => ({
   observed: [] as number[],
   decoded: [] as number[],
@@ -82,7 +82,7 @@ it("rejects an overflowing ULEB pointer instead of wrapping it to a fabricated f
       },
     }),
   );
-  expect(report.ranges.map((r) => r.start)).toEqual([address(UNWIND_FN_B)]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
   expect(report.coverage.status).toBe("partial");
 });
 
@@ -99,7 +99,7 @@ it("rejects a padded negative SLEB range instead of publishing a huge positive s
       },
     }),
   );
-  expect(report.ranges.map((r) => r.start)).toEqual([address(UNWIND_FN_B)]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
   expect(report.limitations).toContain("An FDE address range is negative.");
 });
 
@@ -128,7 +128,7 @@ it.each([
         leb128: { pointers: { signed, start, size: [0x20] } },
       }),
     );
-    expect(report.ranges.map((r) => r.start)).toContain(expected);
+    expect(startsOf(report)).toContain(expected);
     expect(report.coverage.status).toBe("complete");
   },
 );
@@ -148,7 +148,7 @@ it.each(
         leb128: { pointers: { signed: true, start, size: [0x20] } },
       }),
     );
-    expect(report.ranges.map((r) => r.start)).toEqual([address(UNWIND_FN_B)]);
+    expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
     expect(report.coverage.status).toBe("partial");
   },
 );
@@ -180,6 +180,11 @@ const parse = async (
     ),
   );
 };
+
+const BOTH_STARTS = [address(UNWIND_FN_A), address(UNWIND_FN_B)];
+
+const startsOf = (report: Awaited<ReturnType<typeof parse>>) =>
+  report.ranges.map((range) => range.start);
 
 it("recovers two ELF64 ranges, an indirect personality, and a header mismatch", async () => {
   const report = await parse(elfUnwindFixture());
@@ -313,10 +318,7 @@ it.each([
     expect(report.format).toBe(bits === 64 ? "elf64" : "elf32");
     expect(report.byte_order).toBe(little ? "little" : "big");
     expect(report.machine).toBe(machine);
-    expect(report.ranges.map((range) => range.start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
+    expect(startsOf(report)).toEqual(BOTH_STARTS);
     expect(report.cies[1]?.personality?.address).toBe(
       address(UNWIND_PERSONALITY),
     );
@@ -350,10 +352,7 @@ it("keeps earlier FDEs when a later record is truncated", async () => {
   const report = await parse(elfUnwindFixture({ truncate: true }));
   expect(report.eh_frame.status).toBe("incomplete");
   expect(report.coverage.status).toBe("partial");
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-  ]);
-  // The second CIE is decoded, but no returned range names it.
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_A)]);
   expect(report.cies.map((cie) => cie.index)).toEqual([0]);
   expect(report.coverage.total_cies).toBe(2);
   expect(report.limitations).toContain(".eh_frame ended inside a record.");
@@ -430,9 +429,7 @@ it("bounds a header-located .eh_frame without a terminator by its search table",
     status: "present",
     source: "program",
   });
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_A)]);
   expect(report.ranges).not.toContainEqual(
     expect.objectContaining({ start: address(UNWIND_FN_B) }),
   );
@@ -458,9 +455,7 @@ it("stops a header-located .eh_frame without a search table at its first undecod
     status: "present",
     source: "program",
   });
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_A)]);
   expect(report.coverage).toMatchObject({
     status: "partial",
     total_ranges: 1,
@@ -533,6 +528,32 @@ it("pages ranges without changing coverage totals", async () => {
     total: 2,
     next_offset: null,
   });
+});
+
+it("preserves section preference and half-open ends across unwind pages", async () => {
+  const bytes = elfUnwindFixture({
+    allocatedSections: [
+      {
+        name: ".overlap.data",
+        address: UNWIND_FN_A,
+        size: 8,
+        executable: false,
+      },
+      {
+        name: ".narrow.text",
+        address: UNWIND_FN_A,
+        size: UNWIND_FN_B - UNWIND_FN_A,
+      },
+      { name: ".distant.text", address: UNWIND_FN_B + 1, size: 8 },
+    ],
+  });
+  const first = await parse(bytes, { offset: 0, limit: 1 });
+  const second = await parse(bytes, { offset: 1, limit: 1 });
+  expect(first.ranges.map(({ section }) => section?.text)).toEqual([
+    ".narrow.text",
+  ]);
+  expect(second.ranges.map(({ section }) => section?.text)).toEqual([".text"]);
+  expect(second.coverage).toEqual(first.coverage);
 });
 
 it("returns only the CIEs a page's ranges name, however many the image has", async () => {
@@ -618,10 +639,7 @@ it.each(["compressed-symbols", "compressed-names", "non-string-names"])(
     else bytes.writeBigUInt64LE(0x800n, section.headerOffset + 8);
 
     const report = await parse(bytes);
-    expect(report.ranges.map(({ start }) => start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
+    expect(startsOf(report)).toEqual(BOTH_STARTS);
     expect(report.ranges.map(({ symbol }) => symbol)).toEqual([null, null]);
     expect(report.coverage).toMatchObject({
       status: "partial",
@@ -640,10 +658,7 @@ it("keeps .eh_frame ranges when .debug_frame is SHT_NOBITS", async () => {
   );
   expect(report.debug_frame).toEqual({ status: "incomplete", location: null });
   expect(report.eh_frame.status).toBe("present");
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
   expect(report.coverage).toMatchObject({
     status: "partial",
     eh_frame_hdr_agreement: "agree",
@@ -718,10 +733,7 @@ it("resolves .eh_frame datarel pointers against the GOT, not .eh_frame_hdr", asy
     raw: 0x3b,
     name: "datarel|sdata4",
   });
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
   expect(report.coverage).toMatchObject({
     status: "complete",
     eh_frame_hdr_agreement: "agree",
@@ -739,16 +751,14 @@ it("does not use a non-allocated GOT section as the data-relative base", async (
   bytes.writeBigUInt64LE(0x500000n, headerOffset + 16);
   const report = await parse(bytes);
   expect(report.coverage.status).toBe("partial");
-  expect(report.ranges.map((range) => range.start)).not.toContain("0x4fc100");
+  expect(startsOf(report)).not.toContain("0x4fc100");
 });
 
 it("leaves .eh_frame datarel pointers unresolved when no GOT is declared", async () => {
   const report = await parse(
     elfUnwindFixture({ header: "match", datarel: "none" }),
   );
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
   expect(report.coverage).toMatchObject({
     status: "partial",
     total_ranges: 1,
@@ -829,10 +839,7 @@ it.each([
       "zRS",
       "zPLRB",
     ]);
-    expect(report.ranges.map((range) => range.start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
+    expect(startsOf(report)).toEqual(BOTH_STARTS);
     expect(report.coverage).toMatchObject({
       status: "complete",
       examined_records: 4,
@@ -841,197 +848,127 @@ it.each([
   },
 );
 
-it.each([
-  ["elf64 little-endian", 64, true],
-  ["elf32 big-endian", 32, false],
-] as const)(
-  "resolves .eh_frame datarel pointers against DT_PLTGOT (%s)",
-  async (_label, bits, little) => {
-    const report = await parse(
-      elfUnwindFixture({ bits, little, header: "match", datarel: "dynamic" }),
-    );
-    expect(report.ranges.map((range) => range.start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
-    expect(report.coverage.status).toBe("complete");
-    expect(report.limitations).toContain(
-      "DW_EH_PE_datarel .eh_frame values were resolved against the GOT base from DT_PLTGOT.",
-    );
-  },
-);
-
-const GOT_UNKNOWN =
-  "A DW_EH_PE_datarel .eh_frame value needs a GOT base that could not be determined; that value is unresolved.";
-
-it.each([
-  ["elf64 little-endian", 64, true],
-  ["elf32 big-endian", 32, false],
-] as const)(
-  "reads DT_PLTGOT through the single PT_DYNAMIC header (%s)",
-  async (_label, bits, little) => {
-    const report = await parse(
-      elfUnwindFixture({
-        bits,
-        little,
-        header: "match",
-        datarel: "dynamic",
-        dynamicPrograms: 1,
-        dynamicSection: false,
-      }),
-    );
-    expect(report.ranges.map((range) => range.start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
-    expect(report.coverage.status).toBe("complete");
-    expect(report.limitations).toContain(
-      "DW_EH_PE_datarel .eh_frame values were resolved against the GOT base from DT_PLTGOT.",
-    );
-  },
-);
-
-it.each([
-  ["repeated PT_DYNAMIC headers", { dynamicPrograms: 2 }],
-  ["repeated SHT_DYNAMIC sections", { duplicate: ".dynamic" }],
-] as const)(
-  "keeps the GOT unknown when %s leave the dynamic table ambiguous",
-  async (_label, options) => {
-    const report = await parse(
-      elfUnwindFixture({ header: "match", datarel: "dynamic", ...options }),
-    );
-    expect(report.ranges.map((range) => range.start)).not.toContain(
-      address(UNWIND_FN_A),
-    );
-    expect(report.coverage.status).toBe("partial");
-    expect(report.limitations).toContain(GOT_UNKNOWN);
-  },
-);
-
-it("keeps the GOT unknown when repeated allocated .got.plt sections disagree", async () => {
-  const report = await parse(
-    elfUnwindFixture({
-      header: "match",
-      datarel: "got",
-      duplicate: ".got.plt",
-    }),
-  );
-  expect(report.ranges.map((range) => range.start)).not.toContain(
-    address(UNWIND_FN_A),
-  );
-  expect(report.coverage.status).toBe("partial");
-  expect(report.limitations).toContain(GOT_UNKNOWN);
-});
-
-it("keeps the GOT unknown when compressed dynamic storage resembles decoded entries", async () => {
-  const bytes = elfUnwindFixture({ header: "match", datarel: "dynamic" });
-  const section = findSection(bytes, ".dynamic");
-  // The payload still resembles ordinary DT_PLTGOT/DT_NULL entries, but the
-  // declaration makes it opaque compressed storage, not a decoded table.
-  bytes.writeBigUInt64LE(0x800n, section.headerOffset + 8);
-  const report = await parse(bytes);
-  expect(report.ranges.map((range) => range.start)).not.toContain(
-    address(UNWIND_FN_A),
-  );
-  expect(report.coverage.status).toBe("partial");
-  expect(report.limitations).toContain(
-    "A DW_EH_PE_datarel .eh_frame value needs a GOT base that could not be determined; that value is unresolved.",
-  );
-});
-
 const DT_NULL = 0;
 const DT_PLTGOT = 3;
 const DT_DEBUG = 21;
 const OTHER_GOT_VA = UNWIND_GOT_VA + 0x1000;
+const GOT_UNKNOWN =
+  "A DW_EH_PE_datarel .eh_frame value needs a GOT base that could not be determined; that value is unresolved.";
 
-it.each([
-  [
-    "a second DT_PLTGOT names another base",
-    [
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      [DT_PLTGOT, OTHER_GOT_VA],
-      [DT_NULL, 0],
-    ],
-  ],
-  [
-    "the table has no DT_NULL terminator",
-    [
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      [DT_DEBUG, 0],
-    ],
-  ],
-  [
-    "the scan bound ends before DT_NULL",
-    [
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      ...Array.from({ length: 4096 }, () => [DT_DEBUG, 0] as const),
-      [DT_PLTGOT, OTHER_GOT_VA],
-      [DT_NULL, 0],
-    ],
-  ],
-] as const)("keeps the GOT unknown when %s", async (_label, dynamicEntries) => {
-  const report = await parse(
-    elfUnwindFixture({ header: "match", datarel: "dynamic", dynamicEntries }),
-  );
-  const starts = report.ranges.map((range) => range.start);
-  expect(starts).not.toContain(address(UNWIND_FN_A));
-  // The second FDE does not depend on the GOT base.
-  expect(starts).toContain(address(UNWIND_FN_B));
-  expect(report.coverage.status).toBe("partial");
-  expect(report.limitations).toContain(GOT_UNKNOWN);
-});
+type UnwindOptions = NonNullable<Parameters<typeof elfUnwindFixture>[0]>;
 
-it("keeps the GOT unknown when PT_DYNAMIC lies outside the file, even with a .got.plt section", async () => {
-  const bytes = elfUnwindFixture({
-    header: "match",
-    datarel: "dynamic",
-    gotPlt: true,
-    dynamicPrograms: 1,
-    dynamicSection: false,
-  });
-  // The single Elf64_Phdr ends the file; move its p_offset to end of file.
-  bytes.writeBigUInt64LE(BigInt(bytes.length), bytes.length - 56 + 8);
-  const report = await parse(bytes);
-  expect(report.ranges.map((range) => range.start)).not.toContain(
-    address(UNWIND_FN_A),
-  );
-  expect(report.coverage.status).toBe("partial");
-  expect(report.limitations).toContain(GOT_UNKNOWN);
-});
+const dynamicUnwind = (options: UnwindOptions = {}) =>
+  elfUnwindFixture({ header: "match", datarel: "dynamic", ...options });
 
-it.each([
+const BIG_ENDIAN_32 = { bits: 32, little: false } as const;
+const PROGRAM_ONLY = { dynamicPrograms: 1, dynamicSection: false } as const;
+
+it.each<[string, UnwindOptions]>([
+  ["an ELF64 little-endian dynamic section", {}],
+  ["an ELF32 big-endian dynamic section", BIG_ENDIAN_32],
+  ["a single ELF64 PT_DYNAMIC header", PROGRAM_ONLY],
+  ["a single ELF32 PT_DYNAMIC header", { ...PROGRAM_ONLY, ...BIG_ENDIAN_32 }],
   [
-    "a repeated DT_PLTGOT names the same base",
-    [
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      [DT_NULL, 0],
-    ],
+    "a repeated DT_PLTGOT naming the same base",
+    {
+      dynamicEntries: [
+        [DT_PLTGOT, UNWIND_GOT_VA],
+        [DT_PLTGOT, UNWIND_GOT_VA],
+        [DT_NULL, 0],
+      ],
+    },
   ],
   [
-    "a conflicting DT_PLTGOT follows DT_NULL",
-    [
-      [DT_PLTGOT, UNWIND_GOT_VA],
-      [DT_NULL, 0],
-      [DT_PLTGOT, OTHER_GOT_VA],
-    ],
+    "a DT_PLTGOT before a conflicting one past DT_NULL",
+    {
+      dynamicEntries: [
+        [DT_PLTGOT, UNWIND_GOT_VA],
+        [DT_NULL, 0],
+        [DT_PLTGOT, OTHER_GOT_VA],
+      ],
+    },
   ],
-] as const)(
-  "resolves the GOT from DT_PLTGOT when %s",
-  async (_label, dynamicEntries) => {
-    const report = await parse(
-      elfUnwindFixture({ header: "match", datarel: "dynamic", dynamicEntries }),
-    );
-    expect(report.ranges.map((range) => range.start)).toEqual([
-      address(UNWIND_FN_A),
-      address(UNWIND_FN_B),
-    ]);
+])(
+  "resolves .eh_frame datarel pointers through %s",
+  async (_label, options) => {
+    const report = await parse(dynamicUnwind(options));
+    expect(startsOf(report)).toEqual(BOTH_STARTS);
     expect(report.coverage.status).toBe("complete");
     expect(report.limitations).toContain(
       "DW_EH_PE_datarel .eh_frame values were resolved against the GOT base from DT_PLTGOT.",
     );
   },
 );
+
+it.each<[string, () => Buffer]>([
+  [
+    "PT_DYNAMIC headers are repeated",
+    () => dynamicUnwind({ dynamicPrograms: 2, gotPlt: true }),
+  ],
+  [
+    "SHT_DYNAMIC sections are repeated",
+    () => dynamicUnwind({ duplicate: ".dynamic", gotPlt: true }),
+  ],
+  [
+    "allocated .got.plt sections disagree",
+    () => dynamicUnwind({ datarel: "got", duplicate: ".got.plt" }),
+  ],
+  [
+    "compressed dynamic storage resembles decoded entries",
+    () => {
+      const bytes = dynamicUnwind();
+      const { headerOffset } = findSection(bytes, ".dynamic");
+      bytes.writeBigUInt64LE(0x800n, headerOffset + 8);
+      return bytes;
+    },
+  ],
+  [
+    "PT_DYNAMIC lies outside the file, even with a .got.plt section",
+    () => {
+      const bytes = dynamicUnwind({ ...PROGRAM_ONLY, gotPlt: true });
+      bytes.writeBigUInt64LE(BigInt(bytes.length), bytes.length - 56 + 8);
+      return bytes;
+    },
+  ],
+  [
+    "a second DT_PLTGOT names another base",
+    () =>
+      dynamicUnwind({
+        dynamicEntries: [
+          [DT_PLTGOT, UNWIND_GOT_VA],
+          [DT_PLTGOT, OTHER_GOT_VA],
+          [DT_NULL, 0],
+        ],
+      }),
+  ],
+  [
+    "the table has no DT_NULL terminator",
+    () =>
+      dynamicUnwind({
+        dynamicEntries: [
+          [DT_PLTGOT, UNWIND_GOT_VA],
+          [DT_DEBUG, 0],
+        ],
+      }),
+  ],
+  [
+    "the scan bound ends before DT_NULL",
+    () =>
+      dynamicUnwind({
+        dynamicEntries: [
+          [DT_PLTGOT, UNWIND_GOT_VA],
+          ...Array.from({ length: 4096 }, () => [DT_DEBUG, 0] as const),
+          [DT_PLTGOT, OTHER_GOT_VA],
+          [DT_NULL, 0],
+        ],
+      }),
+  ],
+])("keeps the GOT unknown when %s", async (_label, build) => {
+  const report = await parse(build());
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
+  expect(report.coverage.status).toBe("partial");
+  expect(report.limitations).toContain(GOT_UNKNOWN);
+});
 
 it("caps .eh_frame_hdr rows at the max_ranges budget and marks the comparison incomplete", async () => {
   const report = await parse(elfUnwindFixture({ header: "duplicate-row" }), {
@@ -1130,10 +1067,7 @@ it("skips an FDE with a raw zero initial location as a discarded entry", async (
   const report = await parse(
     elfUnwindFixture({ header: "match", discardedFde: true }),
   );
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
   expect(report.coverage).toMatchObject({
     status: "complete",
     total_ranges: 2,
@@ -1143,6 +1077,68 @@ it("skips an FDE with a raw zero initial location as a discarded entry", async (
   expect(report.limitations).toContain(
     "1 FDE has a zero initial location and was skipped as a discarded entry.",
   );
+});
+
+it("skips relocatable-object FDEs whose initial locations are unrelocated", async () => {
+  const relocatable = (addend: number): Buffer => {
+    const cie = Buffer.from([
+      0x14, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0x52, 0, 1, 0x7c, 8, 1, 0x1b, 0x0c, 4,
+      4, 0x88, 1, 0, 0,
+    ]);
+    const fde = Buffer.from([
+      0x10, 0, 0, 0, 0x1c, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    fde.writeUInt32LE(addend, 8);
+    const symtab = Buffer.alloc(32);
+    symtab.writeUInt8(0x03, 16 + 12);
+    symtab.writeUInt16LE(1, 16 + 14);
+    const rel = Buffer.alloc(8);
+    rel.writeUInt32LE(cie.length + 8, 0);
+    rel.writeUInt32LE((1 << 8) | 2, 4);
+    const bytes = elfSectionTableFixture(
+      [
+        { name: ".text", type: 1, flags: 6, align: 16, body: Buffer.alloc(64) },
+        {
+          name: ".eh_frame",
+          type: 1,
+          flags: 2,
+          align: 4,
+          body: Buffer.concat([cie, fde, Buffer.alloc(4)]),
+        },
+        { name: ".rel.eh_frame", type: 9, align: 4, body: rel },
+        { name: ".symtab", type: 2, align: 4, body: symtab },
+        { name: ".strtab", type: 3, body: Buffer.alloc(1) },
+      ],
+      { bits: 32, little: true, type: 1, machine: 3 },
+    );
+    for (const [index, link, info, entrySize] of [
+      [3, 4, 2, 8],
+      [4, 5, 2, 16],
+    ] as const) {
+      bytes.writeUInt32LE(link, 52 + index * 40 + 24);
+      bytes.writeUInt32LE(info, 52 + index * 40 + 28);
+      bytes.writeUInt32LE(entrySize, 52 + index * 40 + 36);
+    }
+    return bytes;
+  };
+  for (const addend of [0x30, 0]) {
+    const report = await parse(relocatable(addend));
+    expect(report.type_name).toBe("relocatable");
+    expect(report.ranges).toEqual([]);
+    expect(report.coverage).toMatchObject({
+      status: "partial",
+      total_ranges: 0,
+      examined_records: 2,
+    });
+    expect(report.limitations).toContain(
+      "1 FDE in this relocatable object has an unrelocated initial location; its function start is unknown and it was skipped.",
+    );
+  }
+  const linked = relocatable(0x30);
+  linked.writeUInt16LE(3, 16); // ET_DYN
+  expect((await parse(linked)).ranges).toMatchObject([
+    { start: "0x50", end: "0x60" },
+  ]);
 });
 
 it("does not claim PT_GNU_EH_FRAME was ignored when it supplied the header", async () => {
@@ -1214,15 +1210,31 @@ it("does not decode FDEs against a CIE with an unrecognized augmentation letter"
     elfUnwindFixture({ header: "match", unknownAugmentation: true }),
   );
   expect(report.cies.map((cie) => cie.augmentation.text)).toEqual(["zPLRB"]);
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
   expect(report.coverage.status).toBe("partial");
   expect(report.limitations).toEqual(
     expect.arrayContaining([
       "A CIE augmentation has an unrecognized letter, so its pointer encodings cannot be trusted; that CIE was not decoded.",
       "1 FDE uses a CIE with an unrecognized augmentation letter and was not decoded.",
     ]),
+  );
+});
+
+it("decodes FDEs against a CIE with the AArch64 MTE tagged-frame letter", async () => {
+  const report = await parse(
+    elfUnwindFixture({ header: "match", machine: 183, mteTaggedFrame: true }),
+  );
+  expect(report.cies.map((cie) => cie.augmentation.text)).toEqual([
+    "zRSG",
+    "zPLRB",
+  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
+  expect(report.coverage).toMatchObject({
+    status: "complete",
+    eh_frame_hdr_agreement: "agree",
+  });
+  expect(report.limitations).not.toContain(
+    "A CIE augmentation has an unrecognized letter, so its pointer encodings cannot be trusted; that CIE was not decoded.",
   );
 });
 
@@ -1269,7 +1281,6 @@ it("scans and decodes a symbol name shared by many symbols once, only for FDE st
     total_ranges: 2,
     ranges_with_symbols: 2,
   });
-  // Section names are observed too; only the shared symbol name is counted.
   const shared = (lengths: readonly number[]) =>
     lengths.filter((length) => length === 60000).length;
   expect(shared(stringTable.observed)).toBe(1);
@@ -1280,9 +1291,7 @@ it("skips an FDE whose initial location is indirect instead of reporting the poi
   const report = await parse(
     elfUnwindFixture({ header: "match", indirectStart: true }),
   );
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_B)]);
   expect(report.coverage.status).toBe("partial");
   expect(report.limitations).toEqual(
     expect.arrayContaining([
@@ -1315,9 +1324,7 @@ it("stops a header-located .eh_frame without a search table at a CIE with an unr
       emptyTable: true,
     }),
   );
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_A)]);
   expect(report.coverage).toMatchObject({
     status: "partial",
     total_ranges: 1,
@@ -1335,9 +1342,7 @@ it("reports coverage incomplete when a duplicate PT_GNU_EH_FRAME is ignored", as
   const report = await parse(
     elfUnwindSectionlessFixture({ duplicateProgramHeader: true }),
   );
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-  ]);
+  expect(startsOf(report)).toEqual([address(UNWIND_FN_A)]);
   expect(report.coverage.status).toBe("partial");
   expect(report.limitations).toContain(
     "Multiple PT_GNU_EH_FRAME program headers were declared; only the first was decoded.",
@@ -1357,6 +1362,21 @@ it("bounds the symbol-name text decoded for one page by its own allowance", asyn
       failure: expect.objectContaining({
         kind: "limit",
         limit: { name: "symbol_name_text_bytes", maximum: 16 * 1024 * 1024 },
+      }),
+    }),
+  );
+  const raised = await parse(bytes, {
+    limit: 300,
+    max_text_bytes: 20 * 1024 * 1024,
+  });
+  expect(raised.ranges).toHaveLength(300);
+  await expect(
+    parse(elfUnwindFixture(), { max_text_bytes: 1 }),
+  ).rejects.toThrow(
+    expect.objectContaining({
+      failure: expect.objectContaining({
+        kind: "limit",
+        limit: { name: "symbol_name_text_bytes", maximum: 1 },
       }),
     }),
   );
@@ -1411,10 +1431,7 @@ it("refills a symbol window that ends before a different name's terminator", asy
 it("completes a CIE whose fields follow a NUL at the read window boundary", async () => {
   const bytes = elfUnwindFixture({ header: "match", longAugmentation: 65522 });
   const report = await parse(bytes);
-  expect(report.ranges.map(({ start }) => start)).toEqual([
-    address(UNWIND_FN_A),
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
   expect(report.coverage).toMatchObject({
     status: "complete",
     total_ranges: 2,
@@ -1451,10 +1468,7 @@ it("does not compare or bound by an .eh_frame_hdr search table with an indirect 
   const bytes = elfUnwindFixture({ header: "match" });
   bytes[findSection(bytes, ".eh_frame_hdr").offset + 3] = 0xbb;
   const report = await parse(bytes);
-  expect(report.ranges.map((range) => range.start)).toEqual([
-    address(UNWIND_FN_A),
-    address(UNWIND_FN_B),
-  ]);
+  expect(startsOf(report)).toEqual(BOTH_STARTS);
   expect(report.eh_frame_hdr).toMatchObject({
     status: "incomplete",
     table_entries: 0,
@@ -1513,8 +1527,6 @@ it("names a range from an STT_GNU_IFUNC resolver symbol at its exact start", asy
 });
 
 it("names an ARM Thumb range from a function symbol whose value sets bit 0", async () => {
-  // AAELF32: a Thumb STT_FUNC value is the code address with bit 0 set, and
-  // an IFUNC resolver in Thumb code is marked the same way.
   for (const variant of [
     { symbolSource: "symtab" },
     { symbolSource: "dynsym" },
@@ -1534,7 +1546,6 @@ it("names an ARM Thumb range from a function symbol whose value sets bit 0", asy
       symbol: { text: "alpha" },
     });
   }
-  // Another machine keeps the value as written, so bit 0 names no FDE start.
   const x86 = await parse(
     elfUnwindFixture({ bits: 32, machine: 3, header: "match", thumb: true }),
   );

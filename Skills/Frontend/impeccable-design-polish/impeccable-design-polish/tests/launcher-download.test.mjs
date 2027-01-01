@@ -16,10 +16,20 @@ const COMSPEC = process.env.ComSpec || process.env.COMSPEC || 'C:\\Windows\\Syst
 const PAYLOAD = WINDOWS ? fs.readFileSync(COMSPEC) : Buffer.from('#!/bin/sh\necho verified-engine\n');
 const HASH = createHash('sha256').update(PAYLOAD).digest('hex');
 const BIN = WINDOWS ? 'impeccable.exe' : 'impeccable';
+// REN-5503: the cmd launcher pasted curl's effective URL into command lines,
+// so a redirect target could run commands. Each of these would leave MARKER
+// in the working directory if any part of it ran.
+const MARKER = 'pwned.txt';
+const INJECT = `&echo,pwned>${MARKER}&rem,`;
+// A redirect target curl follows as written: a quote that closes the string
+// the URL was pasted into, then the other characters cmd acts on. Userinfo is
+// the part of the authority where curl accepts them.
+const HOSTILE_USER = `u${INJECT}"^!comspec!%comspec%`;
+const HOSTILE_PATH = `")do,echo,pwned>${MARKER}${INJECT}("%comspec%!comspec!^;=`;
 // The release asset this host's launcher asks for (the cmd tests pin AMD64).
 const ASSET = `impeccable-${WINDOWS ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux'}-${!WINDOWS && process.arch === 'arm64' ? 'arm64' : 'x64'}${WINDOWS ? '.exe' : ''}`;
 
-async function exercise(t, scenario, planted = []) {
+async function exercise(t, scenario, planted = [], reported = '', extraEnv = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const scripts = path.join(root, 'skill scripts');
@@ -127,6 +137,12 @@ async function exercise(t, scenario, planted = []) {
     fs.writeFileSync(path.join(root, `${name}.cmd`),
       `@echo off\r\necho ran>"${path.join(root, `planted-${name}.txt`)}"\r\n${name === 'impeccable' ? 'echo impeccable-engine 0.0.0-test\r\n' : ''}`);
   }
+  if (WINDOWS && scenario === 'shadowed-certutil') {
+    // #2236: MSYS2 puts NSS's certutil ahead of System32 on PATH. It hashes
+    // nothing, so the launcher must call Windows' own by its full path.
+    fs.writeFileSync(path.join(tools, 'certutil.cmd'),
+      `@echo off\r\necho ran>"${path.join(root, 'shadow-certutil.txt')}"\r\necho Utility to manipulate NSS certificate databases\r\nexit /b 1\r\n`);
+  }
   if (!WINDOWS && scenario === 'github-outage') {
     fs.writeFileSync(path.join(tools, 'curl'), "#!/bin/sh\nprintf '%s' '504 https://release-assets.githubusercontent.com/asset'\nexit 22\n", { mode: 0o755 });
   }
@@ -154,6 +170,21 @@ async function exercise(t, scenario, planted = []) {
     fs.writeFileSync(launcher, source.replace(/^curl\.exe [^\r\n]*\r?\n/gm,
       '>"%staging%\\http.txt" echo 504 https://release-assets.githubusercontent.com/asset\r\ncmd /c exit 22\r\n'));
   }
+  if (scenario.startsWith('reported')) {
+    // What curl reports (status, effective URL, message) is the answering
+    // server's to choose. Hand the launcher that text byte for byte, including
+    // characters curl itself would encode or refuse.
+    const report = path.join(root, 'reported.txt');
+    fs.writeFileSync(report, reported);
+    if (WINDOWS) {
+      const source = fs.readFileSync(launcher, 'utf8');
+      assert.match(source, /^curl\.exe .*$/m);
+      fs.writeFileSync(launcher, source.replace(/^curl\.exe [^\r\n]*\r?\n/gm,
+        () => `copy /y "${report}" "%staging%\\http.txt" >nul\r\ncmd /c exit 22\r\n`));
+    } else {
+      fs.writeFileSync(path.join(tools, 'curl'), `#!/bin/sh\ncat '${report}'\nexit 22\n`, { mode: 0o755 });
+    }
+  }
   if (WINDOWS && scenario === 'cache-write-failure') {
     // The cmd launcher claims a fresh staging directory per run, so no
     // pre-created path can collide with it; fail the claim itself instead.
@@ -170,7 +201,7 @@ async function exercise(t, scenario, planted = []) {
     const fault = path.join(tools, 'fault.cmd');
     const hashFault = ['hash-failure', 'removed-during-hash'].includes(scenario);
     const operation = hashFault
-      ? 'certutil -hashfile "%~1" SHA256 >"%~2" 2>nul'
+      ? '"%SystemRoot%\\System32\\certutil.exe" -hashfile "%~1" SHA256 >"%~2" 2>nul'
       : 'move /y "%part%" "%cached%" >nul 2>nul';
     let script;
     if (hashFault) {
@@ -192,12 +223,16 @@ async function exercise(t, scenario, planted = []) {
   const interrupt = scenario.startsWith('interrupt-') ? scenario.slice('interrupt-'.length) : null;
   let stalled;
   const stall = new Promise(resolve => { stalled = resolve; });
-  let redirectBase;
-  if (scenario === 'outage-redirect') {
-    const storage = http.createServer((req, res) => { res.writeHead(504); res.end(); });
+  let redirectTo;
+  if (scenario.endsWith('redirect')) {
+    const storage = http.createServer((req, res) => {
+      if (scenario === 'hostile-redirect') { res.end(PAYLOAD); return; }
+      res.writeHead(504); res.end();
+    });
     await new Promise(resolve => storage.listen(0, '127.0.0.1', resolve));
     t.after(() => new Promise(resolve => storage.close(resolve)));
-    redirectBase = `http://localhost:${storage.address().port}`;
+    const hostile = scenario.includes('hostile');
+    redirectTo = `http://${hostile ? `${HOSTILE_USER}@` : ''}localhost:${storage.address().port}/engine${hostile ? HOSTILE_PATH : ''}`;
   }
   const server = http.createServer((req, res) => {
     requests.push(req.url);
@@ -212,9 +247,7 @@ async function exercise(t, scenario, planted = []) {
       return;
     }
     if (scenario === 'outage-503') { res.writeHead(503); res.end(); return; }
-    if (scenario === 'outage-redirect') {
-      res.writeHead(302, { location: `${redirectBase}/engine` }); res.end(); return;
-    }
+    if (redirectTo) { res.writeHead(302, { location: redirectTo }); res.end(); return; }
     if (scenario === 'download-failure') res.writeHead(404);
     res.end(scenario === 'empty-download' ? '' : PAYLOAD);
   });
@@ -223,15 +256,16 @@ async function exercise(t, scenario, planted = []) {
   // Keep system tools, but exclude user/npm PATH candidates and all launcher
   // overrides so the test cannot accidentally execute an installed engine.
   const env = {
-    PATH: WINDOWS ? `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` : `${tools}:/usr/bin:/bin`,
+    PATH: WINDOWS ? `${scenario === 'shadowed-certutil' ? `${tools};` : ''}${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` : `${tools}:/usr/bin:/bin`,
     HOME: home, USERPROFILE: home, TEMP: root, TMP: root,
     IMPECCABLE_HOME: cache,
     IMPECCABLE_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
+    ...extraEnv,
     ...(WINDOWS ? { SystemRoot: process.env.SystemRoot, ComSpec: COMSPEC, PROCESSOR_ARCHITECTURE: scenario === 'arm64-fallback' ? 'ARM64' : 'AMD64' } : {}),
   };
   const run = () => new Promise((resolve, reject) => {
     const child = WINDOWS
-      ? spawn(COMSPEC, ['/d', '/s', '/c', `""${launcher}" /d /c echo verified-engine"`], { env, cwd: root, windowsVerbatimArguments: true, timeout: 20000 })
+      ? spawn(COMSPEC, ['/d', ...(scenario === 'reported-delayed' ? ['/v:on'] : []), '/s', '/c', `""${launcher}" /d /c echo verified-engine"`], { env, cwd: root, windowsVerbatimArguments: true, timeout: 20000 })
       : spawn('/bin/sh', [launcher], { env, cwd: root, timeout: 20000, detached: Boolean(interrupt) });
     // Signal the whole process group, as Ctrl-C or GNU timeout would.
     if (interrupt) stall.then(() => process.kill(-child.pid, interrupt));
@@ -243,6 +277,7 @@ async function exercise(t, scenario, planted = []) {
     child.on('close', (status, signal) => resolve({ status, signal, stdout, stderr }));
   });
   const result = await run();
+  assert.ok(!fs.existsSync(path.join(root, MARKER)), 'text from the download server ran as a command');
   for (const name of planted) {
     assert.ok(!fs.existsSync(path.join(root, `planted-${name}.txt`)), `${name} ran from the working directory`);
   }
@@ -259,11 +294,28 @@ async function exercise(t, scenario, planted = []) {
     assert.equal(requests.length, requestCount, 'subsequent runs use the cached engine without network');
   }
   assert.equal(result.signal, null, JSON.stringify(result));
-  const noDownload = scenario === 'github-outage' || scenario.startsWith('cache-') || scenario.startsWith('no-manifest')
+  const noDownload = ['github-outage', 'reported', 'reported-delayed'].includes(scenario) || scenario.startsWith('cache-') || scenario.startsWith('no-manifest')
     || ['cached-unstamped', 'cached-empty-stamp', 'cached-foreign-stamp', 'cached-digest-only-stamp', 'cached-stamp-trusted'].includes(scenario);
   assert.equal(requests.length, noDownload ? 0 : scenario.startsWith('outage-') ? 3 : 1,
     'cache failures, a missing digest and a verified cache make no request; other scenarios download once');
-  return { ...result, survivors, files: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [], requests, cacheDir };
+  return { ...result, survivors, files: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [], requests, cacheDir, root };
+}
+
+// In Codex's sandbox the setup advice shrinks to who is blocking and the one command that works.
+for (const [scenario, network, blocked] of [
+  ['cache-directory-failure', 'on', true],
+  ['cache-write-failure', 'on', true],
+  ['transport-failure', 'off', true],
+  ['transport-failure', 'on', false],
+]) {
+  test(`launcher ${blocked ? 'names' : 'does not blame'} Codex for ${scenario} with its network ${network}`, { skip: WINDOWS ? 'POSIX launcher' : false }, async t => {
+    const result = await exercise(t, scenario, [], '', { CODEX_SANDBOX: 'seatbelt', ...(network === 'off' ? { CODEX_SANDBOX_NETWORK_DISABLED: '1' } : {}) });
+    assert.equal(result.status, 127, JSON.stringify(result));
+    assert.equal(/Codex/.test(result.stderr), blocked, result.stderr);
+    if (!blocked) return;
+    assert.ok(result.stderr.includes(`"${result.root}/skill scripts/impeccable" engine-probe`), result.stderr);
+    assert.doesNotMatch(result.stderr, /IMPECCABLE_HOME|IMPECCABLE_BIN|curl exit/);
+  });
 }
 
 for (const scenario of ['cache-directory-failure', 'cache-write-failure', 'download-failure', 'transport-failure']) {
@@ -309,6 +361,13 @@ test('cmd launcher runs nothing from the working directory', { skip: WINDOWS ? f
     }
   }
   assert.deepEqual(failures, []);
+});
+
+test('cmd launcher hashes with Windows certutil when another one is first on PATH', { skip: WINDOWS ? false : 'Windows-only cmd launcher' }, async t => {
+  const result = await exercise(t, 'shadowed-certutil');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /verified-engine/);
+  assert.ok(!fs.existsSync(path.join(result.root, 'shadow-certutil.txt')), 'the certutil on PATH ran');
 });
 
 test('launcher reads a CRLF manifest whose last line has no newline', async t => {
@@ -576,7 +635,8 @@ const CACHED_ARGS = WINDOWS ? ['/d', '/c', 'echo verified-engine'] : ['engine-pr
 
 async function runWithSibling(t, { version, probeStatus = 0, mode = 0o755, cached = false, slot = 'sibling', args = ['engine-probe'], homeOnPath = false, homePathSpelling = d => d }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-sibling-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Windows can hold a just-run .exe open for a moment.
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   // A space and a parenthesis, as in C:\\Program Files (x86).
   const scripts = path.join(root, 'skill (scripts)');
   const home = path.join(root, 'home');
@@ -744,7 +804,7 @@ for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]]) {
   });
 }
 
-for (const [scenario, host, status] of [['outage-503', '127.0.0.1', 503], ['outage-redirect', 'localhost', 504]]) {
+for (const [scenario, host, status] of [['outage-503', '127.0.0.1', 503], ['outage-redirect', 'localhost', 504], ['outage-hostile-redirect', 'localhost', 504]]) {
   test(`launcher attributes ${scenario} to the final download host`, async t => {
     const result = await exercise(t, scenario);
     assert.equal(result.status, 127, result.stderr);
@@ -759,6 +819,55 @@ test('launcher attributes GitHub storage outages to GitHub', async t => {
   assert.equal(result.status, 127);
   // cmd echo adds a trailing space before redirection and uses CRLF.
   assert.equal(result.stderr.trimEnd(), "impeccable: could not download engine 0.0.0-test: GitHub's downloads are failing right now (HTTP 504 from release-assets.githubusercontent.com). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered.");
+});
+
+test('launcher verifies and runs a download redirected to a URL made of shell syntax', async t => {
+  const result = await exercise(t, 'hostile-redirect');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /verified-engine/);
+  assert.equal(result.stderr, '');
+});
+
+for (const [what, reported, shown] of [
+  ['an ampersand in the host', `504 https://x${INJECT}/asset`, `x${INJECT} is failing right now (HTTP 504)`],
+  ['a quote in the host', `504 https://x"${INJECT}"/asset`, `x"${INJECT}" is failing right now (HTTP 504)`],
+  ['a closed for set in the host', `504 https://x")do,echo,pwned>${MARKER}&rem,("/asset`, `x")do,echo,pwned>${MARKER}&rem,(" is failing right now (HTTP 504)`],
+  ['every character cmd acts on in the host', '503 https://%comspec%!comspec!^|<>(),;=&/asset', '%comspec%!comspec!^|<>(),;=& is failing right now (HTTP 503)'],
+  // Text between single quotes in a for set is a command to cmd.
+  ['a quoted command in the host', `504 https://x",'echo,pwned>${MARKER}',"y/asset`, `x",'echo,pwned>${MARKER}',"y is failing right now (HTTP 504)`],
+  // Only cmd takes a status by its first digit; sh wants three.
+  ['shell syntax in the status', `5${INJECT} https://example.com/asset`, WINDOWS ? `example.com is failing right now (HTTP 5${INJECT})` : '(curl exit 22: '],
+  ["shell syntax in curl's message", `404 https://example.com/asset "${INJECT}`, `(curl exit 22: "${INJECT})`],
+  ['userinfo and a port', '503 https://user:secret@mirror.example:8443/asset', ': mirror.example is failing right now (HTTP 503)'],
+  ['a bracketed IPv6 host', '503 http://[::1]:8080/asset', ': [::1] is failing right now (HTTP 503)'],
+  ['userinfo before a bracketed IPv6 host', '503 http://user:secret@[::1]:8080/asset', ': [::1] is failing right now (HTTP 503)'],
+]) {
+  test(`launcher prints ${what} as text and runs none of it`, async t => {
+    const result = await exercise(t, 'reported', [], reported);
+    assert.equal(result.status, 127, JSON.stringify(result));
+    assert.ok(result.stderr.includes(shown), result.stderr);
+    assert.doesNotMatch(result.stderr, /secret|not recognized|was unexpected|syntax of the command/);
+    assert.deepEqual(result.files, []);
+  });
+}
+
+test('cmd launcher keeps reported text literal when cmd starts with delayed expansion on', { skip: WINDOWS ? false : 'Windows-only: cmd /v:on' }, async t => {
+  const result = await exercise(t, 'reported-delayed', [], '503 https://%comspec%!comspec!^|<>(),;=&/asset');
+  assert.equal(result.status, 127, JSON.stringify(result));
+  assert.ok(result.stderr.includes('%comspec%!comspec!^|<>(),;=& is failing right now (HTTP 503)'), result.stderr);
+});
+
+test('cmd launcher never pastes what the download server reported into a command line', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'skill/scripts/impeccable.cmd'), 'utf8');
+  // %var% is pasted in before cmd parses the line; for variables and !var! are not.
+  assert.doesNotMatch(source, /%(http_status|download_host|host_text|host_char|curl_error|effective_url)[:%]/);
+  // Nor is it put in a for set, where quoted text is a string or a command.
+  assert.doesNotMatch(source, /\bin \([^)\r\n]*(%%[a-z]|!)/i);
+  // Nothing reads the report before the checksum has decided: only a failed download explains itself.
+  const failed = source.indexOf('\n:download_failed');
+  const reads = [...source.matchAll(/in \("%staging%\\http\.txt"\)/g)];
+  assert.ok(failed > 0 && reads.length > 0);
+  assert.ok(reads.every(read => read.index > failed), 'http.txt is read only in :download_failed');
 });
 
 // #1237: hooks run this launcher on every edit and turn end, and on a loaded
@@ -840,6 +949,59 @@ for (const [arch, manifestAsset] of [['AMD64', 'impeccable-windows-x64.exe'], ['
   });
 }
 
+// An offline bundle ships only windows-x64, which Windows on ARM can run.
+for (const [name, present, expected] of [
+  ['runs a bundled x64 sibling', ['windows-x64'], 'windows-x64'],
+  ['prefers a bundled arm64 sibling', ['windows-x64', 'windows-arm64'], 'windows-arm64'],
+]) {
+  test(`sh launcher on Windows ARM64 ${name}`, { skip: WINDOWS ? 'POSIX shell stand-in for Git Bash' : false }, t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-woa-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const scripts = path.join(root, 'scripts');
+    for (const target of present) {
+      fs.mkdirSync(path.join(scripts, 'bin', target), { recursive: true });
+      fs.writeFileSync(path.join(scripts, 'bin', target, 'impeccable.exe'),
+        `#!/bin/sh\n[ "$1" = engine-probe ] && echo impeccable-engine 0.0.0-test && exit 0\necho ${target}\n`, { mode: 0o755 });
+    }
+    fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
+    fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable'), path.join(scripts, 'impeccable'));
+    const result = spawnSync('/bin/sh', [path.join(scripts, 'impeccable'), 'context'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, HOME: root, IMPECCABLE_HOME: path.join(root, 'cache'), IMPECCABLE_DOWNLOAD_BASE: 'http://127.0.0.1:9', OS: 'Windows_NT', PROCESSOR_ARCHITECTURE: 'ARM64' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), expected);
+  });
+}
+
+test('cmd launcher on Windows ARM64 runs a bundled x64 sibling without downloading', { skip: WINDOWS ? false : 'Windows-only cmd.exe check' }, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-woa-cmd-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const scripts = path.join(root, 'scripts');
+  const sibling = path.join(scripts, 'bin', 'windows-x64', 'impeccable.exe');
+  fs.mkdirSync(path.dirname(sibling), { recursive: true });
+  fs.copyFileSync(process.execPath, sibling);
+  fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
+  fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable.cmd'), path.join(scripts, 'impeccable.cmd'));
+  fs.writeFileSync(path.join(root, 'engine-probe.js'), "console.log('impeccable-engine 0.0.0-test');\n");
+  // cmd.exe replaces an inherited PROCESSOR_ARCHITECTURE with the host's, so
+  // the value is set inside the shell that runs the launcher.
+  fs.writeFileSync(path.join(root, 'as-arm64.cmd'), '@set "PROCESSOR_ARCHITECTURE=ARM64"\r\n@call "%~dp0scripts\\impeccable.cmd" %*\r\n');
+  const result = spawnSync(COMSPEC, ['/d', '/c', 'as-arm64.cmd', 'engine-probe'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 20000,
+    env: {
+      PATH: `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}`,
+      SystemRoot: process.env.SystemRoot, ComSpec: COMSPEC, HOME: root, USERPROFILE: root, TEMP: root, TMP: root,
+      IMPECCABLE_HOME: path.join(root, 'cache'), IMPECCABLE_DOWNLOAD_BASE: 'http://127.0.0.1:9',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'impeccable-engine 0.0.0-test');
+  assert.equal(result.stderr, '');
+});
+
 // #1462: Windows hook commands spell the launcher C:\...\scripts\impeccable,
 // and Git Bash hands that backslash-only $0 to the script. On Windows this runs
 // the launcher through Git's own sh; elsewhere a directory literally named
@@ -886,3 +1048,157 @@ for (const form of WINDOWS ? ['absolute'] : ['absolute', 'relative']) {
     assert.equal(result.stdout.trim(), 'impeccable-engine 0.0.0-test');
   });
 }
+
+test('sh launcher fails closed when IMPECCABLE_BIN is set but not runnable (never falls back to sibling or home)', { skip: WINDOWS ? 'POSIX launcher check' : false }, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-envbin-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scripts = path.join(root, 'scripts');
+  const home = path.join(root, 'home');
+  const platDir = path.join(scripts, 'bin', `${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`);
+  const homeBinDir = path.join(home, '.impeccable', 'bin');
+  fs.mkdirSync(platDir, { recursive: true });
+  fs.mkdirSync(homeBinDir, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
+  fs.writeFileSync(path.join(platDir, 'impeccable'), '#!/bin/sh\necho fallback-sibling-ran\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(homeBinDir, 'impeccable'), '#!/bin/sh\necho fallback-home-ran\n', { mode: 0o755 });
+  const launcher = path.join(scripts, 'impeccable');
+  fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable'), launcher);
+  fs.chmodSync(launcher, 0o755);
+
+  const nonExec = path.join(root, 'not-executable');
+  fs.writeFileSync(nonExec, '#!/bin/sh\necho should-not-run\n', { mode: 0o644 });
+  const missing = path.join(root, 'missing-bin');
+  const dirPath = path.join(root, 'a-dir');
+  fs.mkdirSync(dirPath);
+
+  for (const bad of [missing, nonExec, dirPath]) {
+    const result = spawnSync('/bin/sh', [launcher, 'version'], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', HOME: home, IMPECCABLE_BIN: bad },
+    });
+    assert.equal(result.status, 127, `${bad}: ${JSON.stringify(result)}`);
+    assert.equal(result.stdout, '', `${bad}: fallback must not run`);
+    assert.match(result.stderr, /IMPECCABLE_BIN.*refusing to fall back/, `${bad}: ${result.stderr}`);
+  }
+});
+
+test('sh launcher fails closed without looping when IMPECCABLE_BIN points to itself or the npm CLI shim', { skip: WINDOWS ? 'POSIX launcher check' : false }, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-envbin-loop-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scripts = path.join(root, 'scripts');
+  const home = path.join(root, 'home');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
+  const launcher = path.join(scripts, 'impeccable');
+  fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable'), launcher);
+  fs.chmodSync(launcher, 0o755);
+
+  const symlinkLauncher = path.join(root, 'launcher-link');
+  fs.symlinkSync(launcher, symlinkLauncher);
+
+  // Staged npm shim (the exact IMPECCABLE_BIN=$(command -v impeccable) case).
+  fs.mkdirSync(path.join(root, 'cli', 'bin'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(root, 'package.json'));
+  const shim = path.join(root, 'cli', 'bin', 'cli.js');
+  fs.copyFileSync(path.join(ROOT, 'cli/bin/cli.js'), shim);
+  fs.chmodSync(shim, 0o755);
+  const shimLink = path.join(root, 'impeccable-npm-bin');
+  fs.symlinkSync(shim, shimLink);
+
+  for (const [target, pattern] of [
+    [launcher, /IMPECCABLE_BIN.*recursed back into this skill launcher.*refusing to fall back/],
+    [symlinkLauncher, /IMPECCABLE_BIN.*recursed back into this skill launcher.*refusing to fall back/],
+    [shimLink, /IMPECCABLE_BIN.*npm CLI shim.*refusing to fall back/],
+  ]) {
+    const result = spawnSync('/bin/sh', [launcher, 'engine-probe'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: home,
+        IMPECCABLE_BIN: target,
+      },
+    });
+    assert.equal(result.signal, null, `${target}: must exit cleanly instead of timing out`);
+    assert.equal(result.status, 127, `${target}: ${JSON.stringify(result)}`);
+    assert.equal(result.stdout, '', `${target}: fallback must not run`);
+    assert.match(result.stderr, pattern, `${target}: ${result.stderr}`);
+  }
+});
+
+test('cmd launcher source fails closed when IMPECCABLE_BIN is set but missing, a directory, or recursive', () => {
+  const cmd = fs.readFileSync(path.join(ROOT, 'skill/scripts/impeccable.cmd'), 'utf8');
+  assert.match(cmd, /if not exist "%IMPECCABLE_BIN%" goto bad_env_bin/);
+  assert.match(cmd, /if exist "%IMPECCABLE_BIN%\\" goto bad_env_bin/);
+  assert.match(cmd, /if \/I "%IMPECCABLE_BIN_LAUNCHER_GUARD%"=="%~f0" goto recursive_env_bin/);
+  assert.match(cmd, /set "IMPECCABLE_BIN_LAUNCHER_GUARD=%~f0"/);
+  assert.match(cmd, /:bad_env_bin[\s\S]*refusing to fall back[\s\S]*exit \/b 127/);
+  assert.match(cmd, /:recursive_env_bin[\s\S]*recursed back into this skill launcher[\s\S]*exit \/b 127/);
+});
+
+test('cmd launcher fails closed on Windows when IMPECCABLE_BIN is missing, an empty directory, or points to itself', { skip: WINDOWS ? false : 'Windows-only cmd.exe check' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'impeccable-launcher-cmd-envbin-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scripts = path.join(root, 'scripts');
+  const home = path.join(root, 'home');
+  const siblingDir = path.join(scripts, 'bin', 'windows-x64');
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'VERSION'), '0.0.0-test\n');
+  fs.copyFileSync(COMSPEC, path.join(siblingDir, 'impeccable.exe'));
+  const launcher = path.join(scripts, 'impeccable.cmd');
+  fs.copyFileSync(path.join(ROOT, 'skill/scripts/impeccable.cmd'), launcher);
+
+  const missing = path.join(root, 'missing-bin.exe');
+  const emptyDir = path.join(root, 'empty-dir');
+  fs.mkdirSync(emptyDir);
+
+  for (const [bad, pattern] of [
+    [missing, /IMPECCABLE_BIN.*refusing to fall back/],
+    [emptyDir, /IMPECCABLE_BIN.*refusing to fall back/],
+    [launcher, /IMPECCABLE_BIN.*recursed back into this skill launcher.*refusing to fall back/],
+  ]) {
+    const env = {
+      PATH: `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}`,
+      HOME: home,
+      USERPROFILE: home,
+      TEMP: root,
+      TMP: root,
+      IMPECCABLE_HOME: path.join(root, 'cache'),
+      IMPECCABLE_BIN: bad,
+      SystemRoot: process.env.SystemRoot,
+      ComSpec: COMSPEC,
+      PROCESSOR_ARCHITECTURE: 'AMD64',
+    };
+    const result = await new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const child = spawn(COMSPEC, ['/d', '/s', '/c', `""${launcher}" /c echo fallback-ran"`], {
+        env,
+        cwd: root,
+        windowsVerbatimArguments: true,
+      });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (child.pid) {
+          spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        }
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      }, 10000);
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.on('error', err => { clearTimeout(timer); reject(err); });
+      child.on('close', (status, signal) => {
+        clearTimeout(timer);
+        resolve({ status, signal, timedOut, stdout, stderr });
+      });
+    });
+    assert.equal(result.timedOut, false, `${bad}: timed out and killed child tree`);
+    assert.equal(result.signal, null, `${bad}: ${JSON.stringify(result)}`);
+    assert.equal(result.status, 127, `${bad}: ${JSON.stringify(result)}`);
+    assert.equal(result.stdout.trim(), '', `${bad}: fallback must not run`);
+    assert.match(result.stderr, pattern, `${bad}: ${result.stderr}`);
+  }
+});

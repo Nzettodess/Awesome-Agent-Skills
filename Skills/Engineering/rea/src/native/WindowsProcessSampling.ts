@@ -7,12 +7,12 @@ import {
   type AnalysisResourceConstraintError,
   cancelledBy,
   carriedReason,
+  isAborted,
 } from "../domain/analysisErrorCore.js";
 import { isPeFormat, type BinaryTarget } from "../domain/binaryTargetTypes.js";
-import { fixedNativeAllowance } from "../domain/native/nativeDeadlines.js";
 import {
   aggregateWindowsProcessSamples,
-  WINDOWS_PROCESS_SAMPLE_OUTPUT_BUDGET_BYTES,
+  windowsProcessSampleOutputLimit,
   windowsProcessCpuTimesSchema,
   windowsProcessMemoryCountersSchema,
   windowsProcessSamplingInputSchema,
@@ -22,6 +22,7 @@ import {
   type WindowsProcessSamplingInput,
   type WindowsProcessSamplingResult,
 } from "../domain/native/windowsProcessSampling.js";
+import type { AnalysisParameterLimit } from "../domain/analysisSettings.js";
 import { decodeLimit } from "../domain/parseFailure.js";
 import { parseLimitConstraint } from "../domain/parseFailureAnalysisError.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
@@ -47,7 +48,6 @@ const INITIAL_SELECTION_FIELDS = new Map<string, "pid">([
   ["target-mismatch", "pid"],
 ]);
 
-/** Adapter-owned wire schema for raw `process_sample_snapshot` addon replies. */
 const nativeThreadSchema = z.strictObject({
   tid: z.int().nonnegative(),
   creation_time: z.number().nullable(),
@@ -101,7 +101,6 @@ const nativeResponseSchema = z.discriminatedUnion("ok", [
   }),
 ]);
 
-/** Narrow probe seam so sampling aggregation, cancellation, and failure handling are unit-testable on any host. */
 export type WindowsProcessSampleProbe = (
   request: Readonly<Record<string, unknown>>,
   signal?: AbortSignal,
@@ -152,41 +151,38 @@ const validateSnapshotIdentity = (
 };
 
 const createOutputBudgetError = (
-  requiredBytes: number,
+  lowerBoundBytes: number,
+  limit: AnalysisParameterLimit,
 ): AnalysisResourceConstraintError =>
   parseLimitConstraint(
     OPERATION,
     "memory",
     decodeLimit(
       "windows-process-sample",
-      `Windows process samples exceeded the fixed 64 MiB output budget (${String(WINDOWS_PROCESS_SAMPLE_OUTPUT_BUDGET_BYTES)} bytes). Reduce max_samples, max_threads, or max_modules, or disable include_threads / include_modules. This release has no runtime override.`,
+      `Windows process samples exceeded the output budget of ${String(limit.effective_value)} bytes after observing at least ${String(lowerBoundBytes)} weighted bytes.`,
       {
         name: "sample_windows_process_output_bytes",
-        maximum: WINDOWS_PROCESS_SAMPLE_OUTPUT_BUDGET_BYTES,
-        required: requiredBytes,
+        maximum: limit.effective_value,
+        lowerBound: lowerBoundBytes,
       },
     ),
-    fixedNativeAllowance(
-      "The Windows process sampling output allowance",
-      "capture",
-      WINDOWS_PROCESS_SAMPLE_OUTPUT_BUDGET_BYTES,
-      "bytes",
-    ),
+    {
+      retryable: false,
+      limit,
+    },
   );
 
-/** Keep caller cancellation observable through awaited worker cleanup without masking earlier failures. */
 export const finalizeWindowsProcessSampling = (
   result: Result<WindowsProcessSamplingResult, AnalysisError>,
   signal?: AbortSignal,
 ): Result<WindowsProcessSamplingResult, AnalysisError> => {
-  if (signal?.aborted === true && result.ok)
+  if (isAborted(signal) && result.ok)
     return err(
       cancelledBy(OPERATION, signal).retainPartialObservation(result.value),
     );
   return result;
 };
 
-/** Sample an already-running Windows PE process read-only over a bounded interval. */
 export const sampleWindowsProcess = async (
   target: BinaryTarget,
   parameters: unknown,
@@ -222,7 +218,7 @@ export const sampleWindowsProcess = async (
         "Windows read-only process sampling requires an active PE executable target.",
       ),
     );
-  if (options.signal?.aborted === true)
+  if (isAborted(options.signal))
     return err(cancelledBy(OPERATION, options.signal));
 
   const ownedRuntime =
@@ -240,7 +236,6 @@ export const sampleWindowsProcess = async (
   const clock = options.now ?? (() => performance.now());
   const delay = options.sleep ?? waitForAbortableDelay;
   const signal = options.signal;
-  const isAborted = (): boolean => signal?.aborted === true;
   const cancelError = (cause?: unknown) =>
     cancelledBy(OPERATION, signal ?? carriedReason(cause));
   let windowStartedAt = clock();
@@ -252,6 +247,7 @@ export const sampleWindowsProcess = async (
   let launchTime: number | undefined;
   let mappedNtPath: string | undefined;
   let accumulatedBytes = 0;
+  const outputLimit = windowsProcessSampleOutputLimit(input);
   let exitedDuringSampling = false;
   const extraGaps: string[] = [];
   let extraTruncated = false;
@@ -342,12 +338,12 @@ export const sampleWindowsProcess = async (
       const sampleBytes =
         OUTPUT_BUDGET_WEIGHT *
         Buffer.byteLength(JSON.stringify(response.result));
-      if (
-        accumulatedBytes + sampleBytes >
-        WINDOWS_PROCESS_SAMPLE_OUTPUT_BUDGET_BYTES
-      )
+      if (accumulatedBytes + sampleBytes > outputLimit.effective_value)
         return err({
-          error: createOutputBudgetError(accumulatedBytes + sampleBytes),
+          error: createOutputBudgetError(
+            accumulatedBytes + sampleBytes,
+            outputLimit,
+          ),
         });
       accumulatedBytes += sampleBytes;
       launchTime ??= response.result.launch_time;
@@ -359,7 +355,7 @@ export const sampleWindowsProcess = async (
         return err({
           error: cancelledBy(
             OPERATION,
-            signal?.aborted === true && cause.cause === signal.reason
+            isAborted(signal) && cause.cause === signal.reason
               ? signal
               : carriedReason(cause.cause),
           ),
@@ -381,12 +377,15 @@ export const sampleWindowsProcess = async (
     }
   };
 
+  const cancelSample = (message: string, cause?: unknown) => {
+    extraTruncated = true;
+    extraGaps.push(message);
+    return err(cancelError(cause).retainPartialObservation(buildReport()));
+  };
+
   const runSampling = async (): Promise<
     Result<WindowsProcessSamplingResult, AnalysisError>
   > => {
-    // Sample 0 (always collects initial module inventory when include_modules is true).
-    // Anchor the measurement window to the first observation so initial worker startup
-    // and target SHA-256 verification never consume the sampling duration.
     const initialProbe = await invokeProbe(
       input.include_threads,
       input.include_modules,
@@ -399,13 +398,10 @@ export const sampleWindowsProcess = async (
     });
     if (initialProbe.value.process_exited) exitedDuringSampling = true;
 
-    if (isAborted()) {
-      extraTruncated = true;
-      extraGaps.push("Sampling was cancelled after the initial snapshot");
-      return err(cancelError().retainPartialObservation(buildReport()));
+    if (isAborted(signal)) {
+      return cancelSample("Sampling was cancelled after the initial snapshot");
     }
 
-    // Subsequent interval samples until duration_ms, max_samples, or observed process exit.
     while (input.duration_ms > 0 && !exitedDuringSampling) {
       if (timedSamples.length >= input.max_samples) {
         const remaining = remainingWindowMs();
@@ -423,18 +419,15 @@ export const sampleWindowsProcess = async (
       try {
         await delay(sleepMs, signal);
       } catch (cause: unknown) {
-        extraTruncated = true;
-        extraGaps.push(
+        return cancelSample(
           `Sampling was cancelled after ${String(timedSamples.length)} sample(s)`,
+          cause,
         );
-        return err(cancelError(cause).retainPartialObservation(buildReport()));
       }
-      if (isAborted()) {
-        extraTruncated = true;
-        extraGaps.push(
+      if (isAborted(signal)) {
+        return cancelSample(
           `Sampling was cancelled after ${String(timedSamples.length)} sample(s)`,
         );
-        return err(cancelError().retainPartialObservation(buildReport()));
       }
 
       const willBeFinal =
@@ -467,18 +460,13 @@ export const sampleWindowsProcess = async (
         exitedDuringSampling = true;
         break;
       }
-      if (isAborted()) {
-        extraTruncated = true;
-        extraGaps.push(
+      if (isAborted(signal)) {
+        return cancelSample(
           `Sampling was cancelled after ${String(timedSamples.length)} sample(s)`,
         );
-        return err(cancelError().retainPartialObservation(buildReport()));
       }
     }
 
-    // If the loop ended after a non-module sample (e.g., an intermediate probe finished
-    // right after duration_ms elapsed), collect ONLY the final module inventory in a
-    // separate observation without overwriting or discarding any collected interval sample.
     const finalSample = timedSamples[timedSamples.length - 1]!;
     if (
       input.include_modules &&
@@ -487,12 +475,10 @@ export const sampleWindowsProcess = async (
       !finalSample.observation.modules_available &&
       initialProbe.value.modules_available
     ) {
-      if (isAborted()) {
-        extraTruncated = true;
-        extraGaps.push(
+      if (isAborted(signal)) {
+        return cancelSample(
           "Sampling was cancelled before final module delta enumeration",
         );
-        return err(cancelError().retainPartialObservation(buildReport()));
       }
       const finalModProbe = await invokeProbe(false, true);
       if (!finalModProbe.ok) {
@@ -519,12 +505,10 @@ export const sampleWindowsProcess = async (
           windows_directory: finalModProbe.value.windows_directory,
           gaps: finalModProbe.value.gaps,
         };
-        if (isAborted()) {
-          extraTruncated = true;
-          extraGaps.push(
+        if (isAborted(signal)) {
+          return cancelSample(
             "Sampling was cancelled after final module delta enumeration",
           );
-          return err(cancelError().retainPartialObservation(buildReport()));
         }
       }
     }
@@ -541,7 +525,7 @@ export const sampleWindowsProcess = async (
     }
 
     const report = buildReport();
-    return isAborted()
+    return isAborted(signal)
       ? err(cancelError().retainPartialObservation(report))
       : ok(report);
   };

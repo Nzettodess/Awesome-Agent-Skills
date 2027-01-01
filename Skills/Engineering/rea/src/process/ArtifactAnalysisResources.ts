@@ -16,7 +16,6 @@ import {
 import {
   AnalysisArtifactChangedError,
   AnalysisResourceConstraintError,
-  AnalysisOutputError,
   cancelledBy,
   carriedReason,
 } from "../domain/analysisErrorCore.js";
@@ -45,7 +44,6 @@ import type {
   AnalysisParameterLimit,
 } from "../domain/analysisSettings.js";
 
-/** Limitations shared by resource-limited artifact producer observations. */
 export const ARTIFACT_PRODUCER_LIMITATION =
   "Linux prlimit enforces the reported per-process address-space, per-file and CPU limits before execution with no core dumps, preserving tighter inherited soft and hard limits. Input, command deadline and retained output budgets are reported in limits; producer_limits can change their requested defaults on the next call without restart. Output overflow fails. Parser and transport bounds remain independent. These are per-process/per-file limits, not aggregate memory or filesystem quotas; caller-supplied tools and the limiter are trusted.";
 
@@ -54,27 +52,22 @@ export type ArtifactAnalysisRuntime = Pick<
   "path" | "close"
 >;
 
-/** A selected input one resource-owned read admits. */
 export interface SelectedArtifactRead {
   readonly path: string;
-  /** The per-call input budget; its effective value is the largest admitted read. */
   readonly budget: AnalysisParameterLimit;
   readonly observedOutput: AnalysisCapturedOutput | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
-/** The selected and omitted values of an owned producer command's per-call budgets. */
 export interface ProducerCommandLimits {
   readonly selected: {
     readonly command_timeout_ms: number;
     readonly output_bytes: number;
   };
   readonly defaults: { readonly command_timeout_ms: number };
-  /** The control that raises the output budget: a parameter, or a setting backing it. */
   readonly output: AnalysisLimit;
 }
 
-/** What a resource-owned read was doing when it failed. */
 export type ArtifactResourceFailureContext =
   | {
       readonly kind: "selected-input";
@@ -89,18 +82,11 @@ export type ArtifactResourceFailureContext =
     }
   | { readonly kind: "resources"; readonly operation: string };
 
-/**
- * Classifies a raw failure these resources observed. The provider layer owns
- * raw-failure classification, so the consumer supplies it; the resources
- * supply the typed pieces (`selectedFileSize`, `integrityChanged`,
- * `readCleanupFailure`) its dialect is built from.
- */
 export type ArtifactResourceClassifier = (
   cause: unknown,
   context: ArtifactResourceFailureContext,
 ) => AnalysisError;
 
-/** Own admission, artifact descriptors, producer cleanup and private workspaces together. */
 export class ArtifactAnalysisResources {
   readonly #artifacts: {
     readonly scope: ArtifactResourceScope;
@@ -137,15 +123,10 @@ export class ArtifactAnalysisResources {
     signal?: AbortSignal,
     operation = this.operation,
   ): Promise<Result<T, AnalysisError>> {
-    if (this.#closed || signal?.aborted)
-      return Promise.resolve(
-        err(
-          cancelledBy(
-            operation,
-            carriedReason(signal?.aborted ? signal.reason : undefined),
-          ),
-        ),
-      );
+    if (this.#closed || signal?.aborted) {
+      const reason = carriedReason(signal?.aborted ? signal.reason : undefined);
+      return Promise.resolve(err(cancelledBy(operation, reason)));
+    }
     if (this.#busy)
       return Promise.resolve(
         err(
@@ -161,20 +142,22 @@ export class ArtifactAnalysisResources {
     this.#busy = true;
     const running = this.#tail
       .then(() =>
-        this.#artifacts.scope.run(() => {
-          // Failed descriptor cleanup still belongs to the preceding request until
-          // this scope has drained it and admits acquisition for the new request.
+        this.#artifacts.scope.run<Result<T, AnalysisError>>(() => {
           this.#artifacts.operation = operation;
           if (signal?.aborted)
             return Promise.resolve(err(cancelledBy(operation, signal)));
           return work();
-        }),
+        }, signal),
       )
       .catch((cause: unknown) =>
         err(
           this.classify(cause, {
             kind: "resources",
-            operation: this.#artifacts.operation,
+            operation:
+              cause instanceof ArtifactReaderFailure &&
+              cause.reason === "cancelled"
+                ? operation
+                : this.#artifacts.operation,
           }),
         ),
       )
@@ -198,7 +181,6 @@ export class ArtifactAnalysisResources {
     );
   }
 
-  /** Stream-hash a bounded regular file without buffering its full bytes in heap. */
   async hash(
     path: string,
     maximumBytes: number,
@@ -217,7 +199,6 @@ export class ArtifactAnalysisResources {
     return { bytes: snapshot.bytes.byteLength, sha256: snapshot.sha256 };
   }
 
-  /** Admit a selected input and classify its physical failure before later stages. */
   async readSelectedArtifact(input: SelectedArtifactRead) {
     const operation = this.#artifacts.operation;
     try {
@@ -231,7 +212,6 @@ export class ArtifactAnalysisResources {
     }
   }
 
-  /** The read budget and recovery for a selected input larger than it admits. */
   selectedFileSize(input: SelectedArtifactRead, operation: string) {
     const { budget } = input;
     return (cause: ArtifactReaderFailure, details: AnalysisErrorOptions) =>
@@ -257,7 +237,6 @@ export class ArtifactAnalysisResources {
     return this.readKernelLimits(limits, this.#artifacts.scope);
   }
 
-  /** Finish bounded identity reads after output, independently of caller cancellation. */
   async readCommandAfterRun(
     command: string,
     limiter: { readonly path: string; readonly sha256: string },
@@ -288,7 +267,6 @@ export class ArtifactAnalysisResources {
     return current;
   }
 
-  /** A post-run identity read whose failure shows the file changed. */
   integrityChanged(
     cause: ArtifactReaderFailure,
     path: string,
@@ -324,7 +302,6 @@ export class ArtifactAnalysisResources {
     });
   }
 
-  /** Keep a failed command's cleanup owner with the workspace that acquired it. */
   retainCommandCleanup(
     root: ArtifactAnalysisRuntime | undefined,
     cause: unknown,
@@ -434,11 +411,6 @@ export class ArtifactAnalysisResources {
     this.#pending.delete(root);
   }
 
-  /**
-   * This provider's report for a read whose own cleanup failed: its cleanup
-   * error, bound to the read's descriptor leases (or to a retained unresolved
-   * lease), composed with what the read reports apart from that cleanup.
-   */
   readCleanupFailure(
     cause: CleanupFailedRead,
     primary: AnalysisError | undefined,
@@ -459,8 +431,6 @@ export class ArtifactAnalysisResources {
     );
     let leases = cause.cleanupLeases;
     if (leases === undefined) {
-      // An unreported capability cannot be recovered by observing an empty scope.
-      // Retain the unresolved source failure and refuse replacement admission.
       const unresolved = new AnalysisCleanupLease(async () => {
         throw cause;
       }, observation.resources);
@@ -479,7 +449,6 @@ export class ArtifactAnalysisResources {
       : analysisErrorWithCleanupDependencies(primary, failure, operation);
   }
 
-  /** How this provider's owned producer commands report, for the shared classifiers. */
   commandContext(
     { selected: limits, defaults, output }: ProducerCommandLimits,
     effectiveLimits: LinuxResourceLimits | undefined,
@@ -502,7 +471,6 @@ export class ArtifactAnalysisResources {
       outputLimit: {
         limits: { output_bytes: limits.output_bytes },
         limit: output,
-        // The capture stops at the budget, so the output it needs is unmeasured.
         recovery: { retryable: false },
       },
       resourceSignal: (signal) => {
@@ -510,8 +478,6 @@ export class ArtifactAnalysisResources {
           effectiveLimits === undefined
             ? "The effective inherited limit was not reported."
             : `The effective inherited limits are ${String(effectiveLimits.address_space_bytes)} bytes of address space, ${String(effectiveLimits.file_bytes)} bytes per file, and ${String(effectiveLimits.cpu_seconds)} CPU seconds.`;
-        // A producer can raise SIGXCPU/SIGXFSZ without exhausting the retained
-        // rlimit, so an unchanged retry is not a proven failure.
         return {
           limits: effectiveLimits === undefined ? null : { ...effectiveLimits },
           recovery: {

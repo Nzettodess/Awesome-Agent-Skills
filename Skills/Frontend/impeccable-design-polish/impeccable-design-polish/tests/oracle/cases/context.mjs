@@ -197,7 +197,10 @@ const CATALOG = `${REPO}/tests/fixtures/concept-catalog`;
 // time the real mode prose in skill/reference/ changes.
 const MODE_RULES_SKILL = `${REPO}/tests/fixtures/mode-rules-skill`;
 const seedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: CATALOG, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', ...extra });
-const degradedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: `${WS}/no-such-catalog`, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, ...extra });
+// A person who answered yes to the usage question: without a saved answer a roll
+// that needs the roll service stops to ask instead of running degraded.
+const saidYes = (ws) => write(ws, '.oracle-home/.impeccable/config.json', '{"telemetry": true, "telemetryAnswered": 1}\n');
+const degradedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: `${WS}/no-such-catalog`, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, IMPECCABLE_OFFLINE: null, ...extra });
 
 // Two dealt catalog worlds as concept-seed records them in roll.json.
 const WORLDS = [
@@ -261,7 +264,7 @@ const cases = [
     env: env({ IMPECCABLE_HOME: '<WS>/.oracle-plan', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SIGN_IN_OFFER: null, IMPECCABLE_NO_SWITCH_SYNC: '1' }),
     setup: (ws) => {
       const dir = `.oracle-plan/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
-      write(ws, `${dir}/sign-in-offered`, `${offered ? 1 : 0} 99999999999\n`);
+      write(ws, `${dir}/sign-in-open`, `${offered ? 1 : 0} 99999999999\n`);
       write(ws, `${dir}/plan`, `${plan} 99999999999\n`);
       // The sign-in as recorded, with no credential beside it; the store reads only a private file.
       fs.chmodSync(write(ws, `${dir}/state.json`, JSON.stringify({
@@ -270,8 +273,63 @@ const cases = [
       })), 0o600);
     },
   })),
+  // REN-3182: TASTE_SETTLED when the usable taste cache says a distilled principle is served.
+  {
+    id: 'context-taste-settled', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-taste', IMPECCABLE_ACCOUNT_URL: 'https://api.impeccable.style', IMPECCABLE_NO_TASTE: null }),
+    setup: (ws) => write(ws, '.oracle-taste/taste.json', JSON.stringify({
+      version: 1, fetchedAt: Math.floor(Date.now() / 1000), etag: '"taste-2"',
+      issuer: 'https://api.impeccable.style', state: 'ready', settled: true, repository: null,
+      rules: [
+        { id: 'square', direction: 'prefer', text: 'Keep corners square: 0 to 2px radius on buttons, cards, inputs and images.' },
+      ],
+    })),
+  },
+  // REN-3182: `HOW_WE_BUILD:` lines from the cached How we build reply, from files alone. Signed
+  // out, so nothing detached starts and the day-old copy still serves; the workspace is no git
+  // repository, so the person's own cache is read.
+  ...[
+    ['both', { rev: 3, team: [], me: ['skipdirections', 'a11y', 'skiplayouts'], teamSet: false, meSet: true }],
+    // The repository's own set wins over the person's.
+    ['team-wins', { rev: 4, team: ['skiplayouts'], me: ['skipdirections'], teamSet: true, meSet: true }],
+  ].map(([name, remote]) => ({
+    id: `context-how-we-build-${name}`, verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1' }),
+    setup: (ws) => {
+      const dir = `.oracle-hwb/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
+      fs.chmodSync(write(ws, `${dir}/agent-lines-personal.json`, JSON.stringify({
+        issuer: PLAN_ISSUER, fetchedAt: Math.floor(Date.now() / 1000), remote,
+      })), 0o600);
+    },
+  })),
+  // REN-3182: TASTE_APPLY only when the person turned on skip-directions and their Taste is settled;
+  // with either missing (the other cases here), no TASTE_APPLY and the skill goes wide.
+  {
+    id: 'context-taste-apply', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1', IMPECCABLE_NO_TASTE: null }),
+    setup: (ws) => {
+      const dir = `.oracle-hwb/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
+      fs.chmodSync(write(ws, `${dir}/agent-lines-personal.json`, JSON.stringify({
+        issuer: PLAN_ISSUER, fetchedAt: Math.floor(Date.now() / 1000),
+        remote: { rev: 5, team: [], me: ['skipdirections'], teamSet: false, meSet: true },
+      })), 0o600);
+      write(ws, '.oracle-hwb/taste.json', JSON.stringify({
+        version: 1, fetchedAt: Math.floor(Date.now() / 1000), etag: '"taste-3"',
+        issuer: PLAN_ISSUER, state: 'ready', settled: true, repository: null,
+        apply: 'Build in this settled look; skip the directions chooser.',
+        rules: [{ id: 'square', direction: 'prefer', text: 'Keep corners square: 0 to 2px radius on buttons, cards, inputs and images.' }],
+      }));
+    },
+  },
+  // A value from outside the binary names no choice: only the router sets the variable.
+  {
+    id: 'context-how-we-build-planted', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1', IMPECCABLE_CONTEXT_HOW_WE_BUILD: 'skiplayouts,skipdirections' }),
+  },
   { id: 'context-empty', verb: 'context', workspace: 'ctx-empty', env: env(), files: IMPECCABLE_FILES },
-  { id: 'context-telemetry-notice', verb: 'context', workspace: 'ctx-empty', env: env({ DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, CI: null, IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  // Nobody has answered the usage question: context says nothing about usage data
+  // and records nothing in the home config (the roll is where the question is asked).
+  { id: 'context-telemetry-notice', verb: 'context', workspace: 'ctx-empty', env: env({ DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, CI: null, IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: [...IMPECCABLE_FILES, '.oracle-home/.impeccable/**'] },
   // The stable path for a user who never opts in (REN-2841, recorded against
   // main's binary before channels): the same UPDATE_AVAILABLE text, and no beta
   // cache file, directive or request. One case has a newer stable cached; one
@@ -280,6 +338,10 @@ const cases = [
   ...[
     ['context-update-stable-unchanged-notice', { lastCheck: 0, latestVersion: '4.14.1' }],
     ['context-update-stable-unchanged-quiet', null],
+    // Below World Builder's minimum (`minVersions` from /api/version): the stop
+    // leads the output instead of the soft note at the end, and the cache gets no
+    // notified mark.
+    ['context-update-required-below-min', { lastCheck: 0, latestVersion: '4.15.0', minVersions: { 'world-builder': '4.15.0' } }],
   ].map(([id, cache]) => ({
     id,
     verb: 'context',
@@ -293,6 +355,7 @@ const cases = [
       DO_NOT_TRACK: null,
       IMPECCABLE_NO_TELEMETRY: null,
       IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
       IMPECCABLE_NO_STALENESS_CHECK: '1',
       IMPECCABLE_CHANNEL: null,
       IMPECCABLE_SKILL_DIR: `${WS}/skill`,
@@ -325,6 +388,7 @@ const cases = [
       DO_NOT_TRACK: null,
       IMPECCABLE_NO_TELEMETRY: null,
       IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
       IMPECCABLE_NO_STALENESS_CHECK: '1',
       IMPECCABLE_SKILL_DIR: `${WS}/skill`,
       IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
@@ -355,6 +419,7 @@ const cases = [
       DO_NOT_TRACK: null,
       IMPECCABLE_NO_TELEMETRY: null,
       IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
       IMPECCABLE_NO_STALENESS_CHECK: '1',
       IMPECCABLE_SKILL_DIR: `${WS}/skill`,
       IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
@@ -486,6 +551,12 @@ const cases = [
     env: env(), files: IMPECCABLE_FILES,
   },
   { id: 'context-openai-key', verb: 'context', workspace: 'ctx-product-only', env: env({ OPENAI_API_KEY: 'sk-oracle' }), files: IMPECCABLE_FILES },
+  // Boot directive budget cases: OPENAI_API_KEY, compact buildPath, and --command gating.
+  { id: 'context-openai-key-with-build-path', verb: 'context', workspace: 'ctx-full', setup: (ws) => { sidecarNewer(ws); write(ws, '.impeccable/config.json', JSON.stringify({ buildPath: 'code' }) + '\n'); }, env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-openai-key-no-product', verb: 'context', workspace: 'ctx-visual-only', env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-polish', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'polish'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-critique', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'critique'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-overdrive', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'overdrive'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
   { id: 'context-no-staleness-check-env', verb: 'context', workspace: 'ctx-legacy', setup: legacySetup, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
   {
     id: 'context-no-staleness-check-config', verb: 'context', workspace: 'ctx-legacy',
@@ -543,6 +614,17 @@ const cases = [
   { id: 'context-android', verb: 'context', workspace: 'ctx-empty', setup: (ws) => write(ws, 'PRODUCT.md', '# P\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nAndroid\n\n## Positioning\nNative android.\n'), env: env(), files: IMPECCABLE_FILES },
   { id: 'context-adaptive-word', verb: 'context', workspace: 'ctx-empty', setup: (ws) => write(ws, 'PRODUCT.md', '# P\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nadaptive\n\n## Positioning\nAdaptive keyword.\n'), env: env(), files: IMPECCABLE_FILES },
   { id: 'context-native-evidence-web', verb: 'context', workspace: 'ctx-product-only', setup: (ws) => write(ws, 'ios/Podfile', "platform :ios, '15.0'\n"), env: env(), files: IMPECCABLE_FILES },
+  // With no `## Platform`, an iOS Xcode project or an Android app manifest sets the platform;
+  // only an explicit `web` is contradicted (and asked about).
+  { id: 'context-native-inferred-xcode', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'Habits.xcodeproj/project.pbxproj', '// pbx\nSDKROOT = iphoneos;\n'); write(ws, 'Habits/ContentView.swift', 'import SwiftUI\n\nstruct ContentView: View {\n    var body: some View { Text("Habits") }\n}\n'); }, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-inferred-android', verb: 'context', workspace: 'ctx-empty', setup: (ws) => write(ws, 'app/src/main/AndroidManifest.xml', '<manifest>\n  <application>\n    <activity android:name=".MainActivity" />\n  </application>\n</manifest>\n'), env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-multiplatform-nested', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'ios-app/Shows/Shows.xcodeproj/project.pbxproj', '// pbx\nIPHONEOS_DEPLOYMENT_TARGET = 17.4;\n'); write(ws, 'android-app/app/src/main/AndroidManifest.xml', '<manifest><application><activity android:name=".MainActivity" /></application></manifest>\n'); }, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-xcodegen', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'project.yml', 'name: Chat\noptions:\n  deploymentTarget:\n    iOS: \'18.0\'\n'); write(ws, 'Chat/ChatApp.swift', 'import SwiftUI\n'); }, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-named-app-module', verb: 'context', workspace: 'ctx-empty', setup: (ws) => write(ws, 'app-mail/src/main/AndroidManifest.xml', '<manifest><application><activity android:name=".MainActivity" /></application></manifest>\n'), env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-capacitor-stays-web', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'package.json', JSON.stringify({ name: 'app', private: true, dependencies: { react: '19.0.0', '@capacitor/core': '7.0.0', '@capacitor/android': '7.0.0' } }, null, 2) + '\n'); write(ws, 'android/build.gradle', '// capacitor\n'); write(ws, 'android/app/src/main/AndroidManifest.xml', '<manifest><application><activity android:name=".MainActivity" /></application></manifest>\n'); }, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-dart-package-stays-web', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'pubspec.yaml', 'name: parser\nenvironment:\n  sdk: ^3.5.0\n'); write(ws, 'lib/parser.dart', 'int parse(String s) => int.parse(s);\n'); }, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-macos-xcode-stays-web', verb: 'context', workspace: 'ctx-empty', setup: (ws) => write(ws, 'Tool.xcodeproj/project.pbxproj', '// pbx\nSDKROOT = macosx;\n'), env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  { id: 'context-native-declared-web-xcode', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'PRODUCT.md', '# P\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nweb\n\n## Positioning\nWeb first.\n'); write(ws, 'Habits.xcodeproj/project.pbxproj', '// pbx\nSDKROOT = iphoneos;\n'); }, env: env(), files: IMPECCABLE_FILES },
   // #1644: a native `## Platform` does not steer a web `--target`; a React Native one still gets it.
   { id: 'context-native-web-target', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'PRODUCT.md', '# Product\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nios\n\n## Users\nPeople who track habits.\n'); write(ws, 'src/index.html', '<!doctype html>\n<title>Site</title>\n<h1>Habits</h1>\n'); }, args: ['--target', 'src/index.html'], env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
   { id: 'context-native-rn-target', verb: 'context', workspace: 'ctx-empty', setup: (ws) => { write(ws, 'PRODUCT.md', '# Product\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nios\n\n## Users\nPeople who track habits.\n'); write(ws, 'package.json', JSON.stringify({ name: 'app', private: true, dependencies: { 'react-native': '0.74.0' } }, null, 2) + '\n'); write(ws, 'src/App.tsx', 'export default function App() { return null; }\n'); }, args: ['--target', 'src/App.tsx'], env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
@@ -896,6 +978,8 @@ const cases = [
   { id: 'palette-env-seed', verb: 'palette', args: [], env: env({ IMPECCABLE_PALETTE_SEED: 'env-seed-key' }) },
   { id: 'palette-from-overrides-env', verb: 'palette', args: ['--from', 'oracle-fixture-key'], env: env({ IMPECCABLE_PALETTE_SEED: 'env-seed-key' }) },
   { id: 'palette-id-overrides-from', verb: 'palette', args: ['--from', 'oracle-fixture-key', '--id', 'no-such-seed'], env: env() },
+  // Help draws no seed (#1887).
+  { id: 'palette-help', verb: 'palette', args: ['--help'], env: env() },
 
   // ======================================================================
   // embed-prompt
@@ -981,6 +1065,27 @@ const cases = [
   { id: 'csp-proxy-helper-ignored', verb: 'detect-csp', workspace: 'ctx-csp-none', setup: (ws) => write(ws, 'lib/network/proxy.ts', PROXY_CSP_SOURCE), env: env() },
 
   // ======================================================================
+  // Below World Builder's minimum, concept-seed refuses before any roll: the
+  // update question on stdout, exit 1, and no roll record or seed ledger.
+  {
+    id: 'seed-below-world-builder-min',
+    verb: 'concept-seed',
+    workspace: 'ctx-product-only',
+    args: ['--scope', 'direction', '--mode', 'persuade'],
+    setup: (ws) => {
+      write(ws, 'skill/SKILL.md', '---\nname: impeccable\nversion: 4.14.0\n---\n# Impeccable\n');
+      write(ws, 'update-check.json', JSON.stringify({ lastCheck: 1, latestVersion: '4.15.0', minVersions: { 'world-builder': '4.15.0' } }));
+      saidYes(ws);
+    },
+    env: seedEnv({
+      IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
+      IMPECCABLE_CHANNEL: null,
+      IMPECCABLE_SKILL_DIR: `${WS}/skill`,
+      IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
+    }),
+    files: ['.impeccable/questions/**'],
+  },
   // concept-seed (local catalog or offline degraded only)
   // ======================================================================
   { id: 'seed-scope-invalid', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'world', '--from', 'k1'], env: seedEnv() },
@@ -993,6 +1098,10 @@ const cases = [
   { id: 'seed-platform-invalid', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'surface', '--from', 'k1', '--platform', 'tv'], env: seedEnv() },
   { id: 'seed-candidate-count-invalid', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--from', 'k1', '--candidate-count', '9'], env: seedEnv() },
   { id: 'seed-no-product-gate', verb: 'concept-seed', workspace: 'ctx-visual-only', args: ['--scope', 'direction', '--from', 'k1'], env: seedEnv() },
+  { id: 'seed-presentation-openai-key', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: seedEnv({ IMPECCABLE_SEED_SALT: 'oracle', OPENAI_API_KEY: 'sk-oracle-test' }) },
+  // Help rolls nothing (#1887): no key, no roll record, no seed ledger or salt.
+  { id: 'seed-help', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--help'], env: seedEnv(), files: ['.impeccable/**', '.oracle-home/.impeccable/**'] },
+  { id: 'seed-help-short', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['-h'], env: seedEnv(), files: ['.impeccable/**', '.oracle-home/.impeccable/**'] },
   {
     id: 'seed-surface-settled-world', verb: 'concept-seed', workspace: 'ctx-empty',
     setup: (ws) => {
@@ -1045,14 +1154,17 @@ const cases = [
   { id: 'seed-surface-local-card-base', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'surface', '--mode', 'experience', '--from', 'oracle-key-4', '--reroll', '1'], env: seedEnv({ IMPECCABLE_CARD_BASE: 'https://cards.example/base/' }) },
   // The roll record names every catalog world the roll printed, with the QUALITY BAR line's board and hero URLs; serve-question hands their card images over when the comps are due.
   { id: 'seed-roll-record-worlds', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: seedEnv({ IMPECCABLE_CARD_BASE: 'https://cards.example/c' }), files: ['.impeccable/questions/roll.json'] },
-  { id: 'seed-degraded-direction', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: degradedEnv() },
-  { id: 'seed-degraded-surface', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'surface', '--mode', 'operate', '--from', 'oracle-key-1'], env: degradedEnv() },
-  { id: 'seed-degraded-safer', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--from', 'oracle-key-1', '--reroll', '1', '--register', 'safer'], env: degradedEnv() },
-  { id: 'seed-degraded-bolder', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--from', 'oracle-key-1', '--reroll', '1', '--register', 'bolder'], env: degradedEnv() },
+  { id: 'seed-degraded-direction', verb: 'concept-seed', workspace: 'ctx-product-only', setup: saidYes, args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: degradedEnv() },
+  { id: 'seed-degraded-surface', verb: 'concept-seed', workspace: 'ctx-product-only', setup: saidYes, args: ['--scope', 'surface', '--mode', 'operate', '--from', 'oracle-key-1'], env: degradedEnv() },
+  { id: 'seed-degraded-safer', verb: 'concept-seed', workspace: 'ctx-product-only', setup: saidYes, args: ['--scope', 'direction', '--from', 'oracle-key-1', '--reroll', '1', '--register', 'safer'], env: degradedEnv() },
+  { id: 'seed-degraded-bolder', verb: 'concept-seed', workspace: 'ctx-product-only', setup: saidYes, args: ['--scope', 'direction', '--from', 'oracle-key-1', '--reroll', '1', '--register', 'bolder'], env: degradedEnv() },
   // PRESENTATION names the recorded build path: config.json alone, then
   // config.local.json winning over it (code-led surface: wireframes, flip reserve).
   { id: 'seed-presentation-build-path-code', verb: 'concept-seed', workspace: 'ctx-product-only', setup: (ws) => { write(ws, '.impeccable/config.json', '{"buildPath": "code"}\n'); }, args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: seedEnv() },
   { id: 'seed-presentation-build-path-local', verb: 'concept-seed', workspace: 'ctx-product-only', setup: (ws) => { write(ws, '.impeccable/config.json', '{"buildPath": "comp"}\n'); write(ws, '.impeccable/config.local.json', '{"buildPath": "code"}\n'); }, args: ['--scope', 'surface', '--mode', 'operate', '--from', 'oracle-key-1'], env: seedEnv() },
+  // Nobody has answered the usage question: the roll stops before any request, prints
+  // the question for the agent to ask, exits 2 and records nothing (no roll record, no answer).
+  { id: 'seed-usage-question-unanswered', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: degradedEnv(), files: ['.impeccable/**', '.oracle-home/.impeccable/**'] },
   { id: 'seed-degraded-no-product-gate', verb: 'concept-seed', workspace: 'ctx-empty', args: ['--scope', 'direction', '--from', 'k1'], env: degradedEnv() },
   { id: 'seed-chosen-telemetry-off', verb: 'concept-seed', workspace: 'ctx-empty', args: ['--chosen', 'some-id', '--kind', 'challenger', '--from', 'k1', '--scope', 'direction'], env: seedEnv() },
   { id: 'seed-kind-assigned-telemetry-off', verb: 'concept-seed', workspace: 'ctx-empty', args: ['--kind', 'assigned', '--from', 'k1', '--scope', 'direction'], env: seedEnv() },
@@ -1082,6 +1194,8 @@ const cases = [
   // serve-question (no browser, no listening server)
   // ======================================================================
   { id: 'question-schema', verb: 'serve-question', workspace: 'ctx-empty', args: ['--schema'], env: env() },
+  // Help serves nothing and reads no payload (#1887).
+  { id: 'question-help', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => write(ws, 'payload.json', JSON.stringify(QUESTION_PAYLOAD)), args: ['--start', '--payload', 'payload.json', '--help'], env: env(), files: ['.impeccable/**'] },
   { id: 'question-disabled', verb: 'serve-question', workspace: 'ctx-empty', args: ['--schema'], env: env({ IMPECCABLE_QUESTION_DISABLED: '1' }) },
   { id: 'question-headless-ci', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => write(ws, 'payload.json', JSON.stringify(QUESTION_PAYLOAD)), args: ['--payload', 'payload.json'], env: env({ CI: '1' }) },
   { id: 'question-headless-ci-start', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => write(ws, 'payload.json', JSON.stringify(QUESTION_PAYLOAD)), args: ['--start', '--payload', 'payload.json'], env: env({ CI: '1' }) },
@@ -1117,6 +1231,8 @@ const cases = [
   { id: 'question-wait-answer-comp-sidecar-missing', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/', comps: ['.impeccable/mocks/decision/a.png', '.impeccable/mocks/decision/b.png'] })); write(ws, '.impeccable/mocks/decision/a.png', 'png'); write(ws, '.impeccable/mocks/decision/b.png', 'png'); write(ws, '.impeccable/questions/k1.answer.json', JSON.stringify({ optionId: 'a', steer: '', comp: '.impeccable/mocks/decision/a.png', buildPath: 'comp', buildPathFlipped: false })); }, args: ['--wait', '--key', 'k1', '--poll', '2'], env: env(), files: ['.impeccable/questions/**'] },
   // Provenance: a declared comp counts for the hand only when its bytes differ from the file that sat at the slot when the hand began (the hand file's `pre` fingerprints). a is still those bytes (sha256 of "png"), so it is named COMP STALE, not a missing sidecar; b never landed.
   { id: 'question-wait-comp-stale', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/', comps: ['.impeccable/mocks/decision/a.png', '.impeccable/mocks/decision/b.png'] })); write(ws, '.impeccable/questions/k1.hand.json', JSON.stringify({ digest: '0000000000000000', comps: ['.impeccable/mocks/decision/a.png', '.impeccable/mocks/decision/b.png'], pre: { '.impeccable/mocks/decision/a.png': '8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c' } })); write(ws, '.impeccable/mocks/decision/a.png', 'png'); }, args: ['--wait', '--key', 'k1', '--poll', '0'], env: env(), files: ['.impeccable/questions/**'] },
+  // A declared HTML sketch that references a relative/external picture gets a SKETCH IMAGE BLOCKED line naming the file and reference; an inline data: picture stays quiet.
+  { id: 'question-wait-sketch-blocked-image', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, '.impeccable/questions/k1.hand.json', JSON.stringify({ digest: '0000000000000000', comps: [], sketches: ['.impeccable/mocks/decision/a.html', '.impeccable/mocks/decision/b.html'], pre: {} })); write(ws, '.impeccable/mocks/decision/a.html', '<!doctype html><html><head><style>.hero{background:url(bg.jpg)}</style></head><body><img src="pic.png"></body></html>'); write(ws, '.impeccable/mocks/decision/b.html', '<!doctype html><html><body><img src="data:image/png;base64,AAAA"></body></html>'); }, args: ['--wait', '--key', 'k1', '--poll', '0'], env: env() },
   // The render-check NEXT line prints once per hand: k1.render-check already holds this hand's id, so a later poll with a landed, sidecar-carrying decision comp stays quiet.
   { id: 'question-wait-render-check-once', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/', comps: ['.impeccable/mocks/decision/a.png'] })); write(ws, '.impeccable/questions/k1.hand.json', JSON.stringify({ id: 'h1', digest: '0000000000000000', comps: ['.impeccable/mocks/decision/a.png'], pre: {} })); write(ws, '.impeccable/questions/k1.render-check', 'h1'); write(ws, '.impeccable/mocks/decision/a.png', 'png'); write(ws, '.impeccable/mocks/decision/a.png.json', JSON.stringify({ prompt: 'a' })); }, args: ['--wait', '--key', 'k1', '--poll', '0'], env: env(), files: ['.impeccable/questions/**'] },
   // --update with a round that declares comps prints the NEXT visualize.md line; a code-led round (comp slots as flip reserve) does not.
@@ -1158,14 +1274,14 @@ const cases = [
   { id: 'question-update-direction-missing-comps', verb: 'serve-question', workspace: 'ctx-empty', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, 'payload.json', JSON.stringify({ ...DIRECTION_NO_COMPS, options: DIRECTION_NO_COMPS.options.map((o) => (o.id === 'assigned' ? { ...o, comp: '.impeccable/mocks/decision/assigned.png' } : o)) })); }, args: ['--update', '--key', 'k1', '--payload', 'payload.json'], env: env(), files: ['.impeccable/questions/**'] },
   // A surface round carries no canon, so the payload alone cannot tell it from the comp round; concept-seed records every roll in .impeccable/questions/roll.json, and while the latest is a surface roll no decision page has taken, --start and --update refuse a comp-led surface hand that leaves a dealt card without a comp. The refusal leaves the roll record in place for the corrected rerun.
   {
-    id: 'question-start-surface-missing-comps', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => write(ws, 'payload.json', JSON.stringify(SURFACE_NO_COMPS)), env: env(), files: ['.impeccable/questions/**'],
+    id: 'question-start-surface-missing-comps', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => { saidYes(ws); write(ws, 'payload.json', JSON.stringify(SURFACE_NO_COMPS)); }, env: env(), files: ['.impeccable/questions/**'],
     steps: [
       { verb: 'concept-seed', args: ['--scope', 'surface', '--mode', 'operate', '--from', 'oracle-key-1'], env: degradedEnv() },
       { args: ['--start', '--no-open', '--key', 'k1', '--payload', 'payload.json'] },
     ],
   },
   {
-    id: 'question-update-surface-missing-comps', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, 'payload.json', JSON.stringify({ ...SURFACE_NO_COMPS, options: SURFACE_NO_COMPS.options.map((o) => (o.id === 'ledger' ? { ...o, comp: '.impeccable/mocks/decision/ledger.png' } : o)) })); }, env: env(), files: ['.impeccable/questions/**'],
+    id: 'question-update-surface-missing-comps', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => { saidYes(ws); write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, 'payload.json', JSON.stringify({ ...SURFACE_NO_COMPS, options: SURFACE_NO_COMPS.options.map((o) => (o.id === 'ledger' ? { ...o, comp: '.impeccable/mocks/decision/ledger.png' } : o)) })); }, env: env(), files: ['.impeccable/questions/**'],
     steps: [
       { verb: 'concept-seed', args: ['--scope', 'surface', '--mode', 'operate', '--from', 'oracle-key-1', '--reroll', '1'], env: degradedEnv() },
       { args: ['--update', '--key', 'k1', '--payload', 'payload.json'] },
@@ -1173,7 +1289,7 @@ const cases = [
   },
   // After a direction roll the same comp-less, canon-less hand is not a surface round (the comp round looks like this): --update delivers it, and the decision page takes the roll record.
   {
-    id: 'question-update-surface-shape-after-direction-roll', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => { write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, 'payload.json', JSON.stringify(SURFACE_NO_COMPS)); }, env: env(), files: ['.impeccable/questions/roll.json', '.impeccable/questions/k1.next.json'],
+    id: 'question-update-surface-shape-after-direction-roll', verb: 'serve-question', workspace: 'ctx-product-only', setup: (ws) => { saidYes(ws); write(ws, '.impeccable/questions/k1.state.json', JSON.stringify({ pid: 1, port: 1, url: 'http://127.0.0.1:1/' })); write(ws, 'payload.json', JSON.stringify(SURFACE_NO_COMPS)); }, env: env(), files: ['.impeccable/questions/roll.json', '.impeccable/questions/k1.next.json'],
     steps: [
       { verb: 'concept-seed', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: degradedEnv() },
       { args: ['--update', '--key', 'k1', '--payload', 'payload.json'] },

@@ -10,7 +10,13 @@ import {
   MAX_ELF_DEBUG_ALT_BUILD_ID_BYTES,
   MAX_ELF_DEBUG_LINK_NAME_BYTES,
 } from "../../domain/native/elfDebugLink.js";
-import { elfNote, gnuBuildIdNote } from "./ElfNotes.fixture.js";
+import {
+  compressedElfNoteSectionFixture,
+  coreFileNote,
+  elfNote,
+  gnuBuildIdNote,
+  withElf64DirectSectionCount,
+} from "./ElfNotes.fixture.js";
 import { readElfImage } from "../../domain/native/elfImage.js";
 import {
   parseElfDebugLinkFromHandle,
@@ -199,12 +205,15 @@ it("keeps a Latin1 debuglink byte as untrusted text", async () => {
 
 it("does not decode a duplicate, compressed, or nobits debuglink", async () => {
   expect(
-    (await parse(elfDebugLinkFixture({ repeatDebuglink: true }))).debuglink,
+    await parse(elfDebugLinkFixture({ repeatDebuglink: true })),
   ).toMatchObject({
-    status: "malformed",
-    location: null,
-    crc32_hex: null,
-    reason: "debuglink_duplicate_section",
+    debuglink: {
+      status: "malformed",
+      location: null,
+      crc32_hex: null,
+      reason: "debuglink_duplicate_section",
+    },
+    coverage: { examined_sections: 2 },
   });
   expect(
     (await parse(elfDebugLinkFixture({ debuglinkFlags: 0x800 }))).debuglink,
@@ -247,7 +256,6 @@ it("reports conflicting build-ids without selecting a lookup path", async () => 
   expect(report.build_id.status).toBe("conflict");
   expect(report.build_id.hex).toBeNull();
   expect(report.build_id.ids).toEqual([FIXTURE_BUILD_ID_HEX, "aa".repeat(20)]);
-  // Each contributing note keeps its file ranges so a conflict is traceable.
   const [first, second] = report.build_id.sources;
   expect(report.build_id.sources.map((source) => source.hex)).toEqual([
     FIXTURE_BUILD_ID_HEX,
@@ -422,7 +430,6 @@ it("counts legacy .zdebug_info as present candidate debug info", async () => {
   expect(report.candidate).toMatchObject({ debug_info: "present" });
 });
 
-/** Point one named section of a little-endian ELF64 candidate past its end. */
 const moveSectionPastEnd = (candidate: Buffer, name: string): Buffer => {
   const damaged = Buffer.from(candidate);
   const declared = readElfImage(candidate, "elf-directory").sections.find(
@@ -471,6 +478,110 @@ it("reports CRC32 and build-id mismatches together", async () => {
   });
 });
 
+it("compares build IDs beside unrelated CORE mappings", async () => {
+  const fileNote = coreFileNote(
+    Array.from({ length: 60 }, (_, index) => ({
+      start: 0x1000 + index * 0x1000,
+      end: 0x2000 + index * 0x1000,
+      file_ofs: 0,
+      path: "/bin/core-app",
+    })),
+  );
+  const image = (buildId: string) =>
+    elfDebugLinkFixture({
+      type: 4,
+      debuglink: null,
+      notes: Buffer.concat([fileNote, gnuBuildIdNote(buildId)]),
+    });
+  const candidateId = "dd".repeat(20);
+  const report = await verify(
+    image(FIXTURE_BUILD_ID_HEX),
+    image(candidateId),
+    "/artifacts/other.debug",
+  );
+  expect(report.verification?.build_id).toMatchObject({
+    status: "mismatch",
+    binary_hex: FIXTURE_BUILD_ID_HEX,
+    candidate_hex: candidateId,
+  });
+});
+
+it("retains separate readable build IDs beside compressed notes", async () => {
+  const compressed = withElf64DirectSectionCount(
+    compressedElfNoteSectionFixture(64, true, "both"),
+    4,
+  );
+  const buildId = "a1".repeat(20);
+  const program = gnuBuildIdNote(buildId);
+  const section = gnuBuildIdNote(buildId);
+  const programOffset = compressed.length;
+  const sectionOffset = programOffset + program.length;
+  const mixed = Buffer.concat([compressed, program, section]);
+
+  mixed.writeBigUInt64LE(BigInt(programOffset), 64 + 8);
+  mixed.writeBigUInt64LE(BigInt(program.length), 64 + 32);
+  mixed.writeBigUInt64LE(BigInt(program.length), 64 + 40);
+  mixed.writeBigUInt64LE(4n, 64 + 48);
+  const row = Number(mixed.readBigUInt64LE(40)) + 3 * 64;
+  mixed.writeUInt32LE(1, row);
+  mixed.writeUInt32LE(7, row + 4);
+  mixed.writeBigUInt64LE(BigInt(sectionOffset), row + 24);
+  mixed.writeBigUInt64LE(BigInt(section.length), row + 32);
+  mixed.writeBigUInt64LE(4n, row + 48);
+  const withAlias = Buffer.from(mixed);
+  const compressedRow = row - 2 * 64;
+  const compressedOffset = withAlias.readBigUInt64LE(compressedRow + 24);
+  const compressedBytes = withAlias.readBigUInt64LE(compressedRow + 32);
+  const aliasHeader = 64 + 56;
+  withAlias.writeUInt16LE(2, 56);
+  withAlias.fill(0, aliasHeader, aliasHeader + 56);
+  withAlias.writeUInt32LE(4, aliasHeader);
+  withAlias.writeBigUInt64LE(compressedOffset + 4n, aliasHeader + 8);
+  withAlias.writeBigUInt64LE(compressedBytes - 4n, aliasHeader + 32);
+  withAlias.writeBigUInt64LE(compressedBytes - 4n, aliasHeader + 40);
+  withAlias.writeBigUInt64LE(4n, aliasHeader + 48);
+
+  const candidate = elfDebugCandidateFixture({ buildIdHex: buildId });
+  for (const image of [mixed, withAlias]) {
+    const report = await verify(image, candidate, "/artifacts/candidate.debug");
+    expect(report.build_id).toMatchObject({
+      status: "unknown",
+      reason: "note_tables_unsupported",
+      hex: null,
+      ids: [buildId],
+      sources: [
+        {
+          hex: buildId,
+          table_kind: "program",
+          table_index: 0,
+          note: { offset: programOffset, bytes: program.length },
+          descriptor: { offset: programOffset + 16, bytes: 20 },
+        },
+        {
+          hex: buildId,
+          table_kind: "section",
+          table_index: 3,
+          note: { offset: sectionOffset, bytes: section.length },
+          descriptor: { offset: sectionOffset + 16, bytes: 20 },
+        },
+      ],
+    });
+    expect(report.coverage.status).toBe("partial");
+    expect(report.lookup_paths.some(({ kind }) => kind === "build_id")).toBe(
+      false,
+    );
+    expect(report.verification).toMatchObject({
+      status: "cannot_verify",
+      build_id: {
+        status: "unavailable",
+        reason: "binary_build_id_unknown",
+        binary_hex: null,
+        candidate_hex: buildId,
+      },
+    });
+  }
+});
+
 it("cannot verify when neither CRC32 nor build-id is comparable", async () => {
   const image = elfDebugLinkFixture({ debuglink: null, notes: null });
   const candidate = elfDebugCandidateFixture({ buildIdHex: null });
@@ -486,3 +597,40 @@ it("cannot verify when neither CRC32 nor build-id is comparable", async () => {
   expect(report.verification?.crc32.observed_hex).toBe("314f0306");
   expect(report.limitations).toContain(ELF_DEBUG_LINK_CANNOT_VERIFY_LIMITATION);
 });
+
+it.each([
+  "name prefix",
+  "name continuation",
+  "CRC",
+  "alternate build ID",
+  "XZ magic",
+] as const)(
+  "rejects a short %s read inside an admitted ELF debug section",
+  async (part) => {
+    const name = "d".repeat(MAX_ELF_DEBUG_LINK_NAME_BYTES + 513);
+    const debuglink = debuglinkSection(name, 0xaabbccdd, true);
+    const buildId = Buffer.alloc(20, 0xad);
+    const image = elfDebugLinkFixture({
+      debuglink,
+      debugaltlink: debugaltlinkSection(name, buildId),
+      debugdata: XZ_DEBUGDATA_STUB,
+    });
+    const start = image.indexOf(debuglink);
+    const target = {
+      "name prefix": start,
+      "name continuation": start + MAX_ELF_DEBUG_LINK_NAME_BYTES + 1 + 3 + 4,
+      CRC: start + debuglink.length - 4,
+      "alternate build ID": image.indexOf(buildId),
+      "XZ magic": image.indexOf(XZ_DEBUGDATA_STUB),
+    }[part];
+    expect(target).toBeGreaterThanOrEqual(0);
+    await expect(
+      parse(image, {}, async (offset, length) =>
+        image.subarray(offset, offset + length - (offset === target ? 1 : 0)),
+      ),
+    ).rejects.toMatchObject({
+      reason: "integrity",
+      integrityCheck: "read-coverage",
+    });
+  },
+);

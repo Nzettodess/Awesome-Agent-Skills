@@ -4,16 +4,23 @@
 // nothing of it. Before a walk (the persona, the task, the plan) is the panel's own. Every word comes from copy.js.
 // No framework and no build: this folder loads as it is.
 //
-//   panel.html                      the live panel
+//   panel.html?tab=<id>             the live panel, of that tab (toolbar.js)
 //   panel.html?stub=<name>          a stand-in state (stub.js), for looking at each one
 import { COPY } from './copy.js';
+import { PICTURES, READING, playJourneys, showJourneys, POINT, PAIRS, ALIGN_BOX, ALIGN_PAIRS, HEAT_PAIR, HEAT_NONE, OUT, NO_JOURNEYS } from './tiles.js';
 import { resultLink } from '../handoff.js';
 import { emptyView, isLive, reduce } from '../view.js';
 import { BUILD } from '../../shared/build.js';
 import { BARS, listen, meter, speechCtor } from './voice.js';
 import { isLoopback } from '../guard.js';
+import OPTIONS from '../persona-options.js';
 
 const params = new URLSearchParams(location.search);
+const sitePrompt = params.get('prompt') === 'site';
+if (sitePrompt) document.body?.classList?.add('is-site-prompt');
+/** Brief settle window on a focused site-approval popup so a stray keystroke while typing elsewhere can't approve. */
+const SITE_PROMPT_SETTLE_MS = 700;
+const sitePromptReadyAt = sitePrompt ? Date.now() + SITE_PROMPT_SETTLE_MS : 0;
 const app = document.getElementById('app');
 
 let view = emptyView(false);
@@ -23,17 +30,23 @@ let act = () => undefined;
 let account = BUILD.account ? undefined : null;
 /** Whether the panel's last sign-in did not finish: said until one does. */
 let signInFailed = false;
+/** Why the last sign-in failed, as the worker says it: `copy` is a copy no server lets in. */
+let signInWhy = null;
 /**
  * The tab this panel's window shows, and its address (undefined on a stand-in). A finished walk's result is drawn on
  * its own tab alone; a walk stopped or failed says so wherever the panel is.
  */
 let here;
 let hereUrl = '';
+/** Whether that tab's page is loading: its `complete` is then a load's, not that of a move of its #fragment. */
+let pageLoading = false;
+/** How many loads have ended there. A check or a drawing that fails with one ending meanwhile was early: it goes once more. */
+let pageLoads = 0;
 /**
  * Before a walk: the personas, the one picked, the task, and where the person is (`home`, `make`, `planning`, `plan`).
  * `sees`: how the persona sees the page on this journey; Make a persona's description, and who it made.
  */
-const pre = { personas: undefined, pick: 0, task: '', screen: 'home', plan: null, note: '', width: 'desktop', sees: 'normal', describe: '', making: false, made: null, signingIn: false, menu: false, connected: false };
+const pre = { personas: undefined, pick: 0, task: '', screen: 'home', plan: null, note: '', width: 'desktop', sees: 'normal', describe: '', making: false, made: null, signingIn: false, menu: false, connected: false, out: 'home' };
 /**
  * "Use a persona from your app", a modal over Make a persona (`modal`): the apps, the one picked (`workspace/repo/app`),
  * whether its dropdown is open, and that app's personas. The home's own are the app's at the tab's address (or the app
@@ -44,7 +57,7 @@ Object.assign(pre, { apps: undefined, modal: false, app: null, appsOpen: false, 
 /** Make a persona's own device and disability (`none`, or one of COPY.make.disabilities). */
 Object.assign(pre, { device: 'desktop', disability: 'none' });
 /** Each disability's icon. */
-const NEEDS = { none: 'person', 'low-vision': 'glasses', blind: 'blind', 'colour-blind': 'palette' };
+const NEEDS = { none: 'person', 'low-vision': 'glasses', blind: 'blind', 'colour-blind': 'palette', motor: 'hand', hearing: 'ear', cognitive: 'steps', dyslexia: 'text' };
 /** The widths a journey may run at (driver.js `DEVICES`, desktop the tab as it is); the last one picked is kept (`walkWidth`). */
 const WIDTHS = ['desktop', 'tablet', 'phone'];
 /** How the persona may see the page (../sight.js), each with its icon; a persona's card names its own (`sees`). */
@@ -139,8 +152,12 @@ const ICONS = {
   palette: ['M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z', 'M7.5 11.5v.1M10 7.5v.1M14.5 7.5v.1M17 11v.1'],
   blind: ['M3 3l18 18', 'M10.6 5.1A10 10 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-2.6 3.5', 'M6.6 6.6C3.7 8.4 2 12 2 12s3.6 7 10 7c1.9 0 3.6-.6 5-1.5', 'M9.9 9.9a3 3 0 0 0 4.2 4.2'],
   person: ['M12 5.5a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z', 'M5 8l7 1.5L19 8', 'M12 9.5V14l-3 7M12 14l3 7'],
+  hand: ['M8 13V5.5a1.5 1.5 0 0 1 3 0V11', 'M11 10V4.5a1.5 1.5 0 0 1 3 0V11', 'M14 10.5V6a1.5 1.5 0 0 1 3 0v7.5c0 4-2.5 7-6.5 7-2.6 0-4.3-1.4-5.6-3.6L3.6 13.5a1.5 1.5 0 0 1 2.6-1.5L8 14'],
+  ear: ['M7 9a5 5 0 0 1 10 0c0 3-2.5 4-3 6.5-.4 2.2-1.6 4-3.8 4-1.7 0-2.9-1.2-3.2-2.7', 'M10 9a2 2 0 0 1 4 0c0 1.2-1 1.8-1.5 2.6'],
+  steps: ['M5 6h3M5 12h3M5 18h3', 'M11 6h8M11 12h8M11 18h8'],
+  text: ['M3 19l4.5-13h1L13 19', 'M4.8 14h6.4', 'M15 12.5a2.5 2.5 0 0 1 5 0V19', 'M20 15.5c-3.5 0-5.5.8-5.5 2s1 1.6 2 1.6c2 0 3.5-1.2 3.5-3.1'],
   plus: ['M12 5v14M5 12h14'],
-  back: ['M19 12H5M11 6l-6 6 6 6'],
+  left: ['M15 5l-7 7 7 7'],
   close: ['M6 6l12 12M18 6L6 18'],
   check: ['M5 12.5l4.5 4.5L19 7.5'],
   down: ['M6 9l6 6 6-6'],
@@ -219,60 +236,71 @@ const name = () => view.who?.name || walker?.name || '';
 /** The persona walking, with its face: the one picked here, else the one the server sent (a walk started elsewhere). */
 const walking = () => (walker && walker.name === view.who?.name ? walker : { name: name(), face: view.who?.face ?? null });
 
-/** The site the panel walks; before a walk, Scan and the cog beside it, which opens the account (`accountMenu`) under it. */
-function top(url = hereUrl, { tools = false, back = null } = {}) {
+/**
+ * The site the panel walks; before a walk, History and the cog beside it, which opens the account (`accountMenu`) under it.
+ * A screen with a way `back` has the chevron before the site, and the cog where the home has it. `none` is what it says
+ * with no site; `more` goes before the cog.
+ */
+function top(url = hereUrl, { tools = false, back = null, act: named = 'back', none = COPY.top.noSite, more = null } = {}) {
   const host = hostOf(url);
   return el('div', { class: 'top' },
-    back ? el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': 'back', title: COPY.top.back, 'aria-label': COPY.top.back, onclick: back }, icon('back')) : null,
-    host ? el('span', { class: 'where' }, COPY.top.walking, ' ', el('b', { text: host })) : el('span', { class: 'where', text: COPY.top.noSite }),
+    back ? el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': named, title: COPY.top.back, 'aria-label': COPY.top.back, onclick: () => { pre.menu = false; back(); } }, icon('left')) : null,
+    host ? el('span', { class: 'where' }, COPY.top.walking, ' ', el('b', { text: host })) : none ? el('span', { class: 'where', text: none }) : null,
     el('span', { class: 'grow' }),
-    // Scan scans: it opens the detector and starts it on the front tab at once, asked for on the press (`here` can
-    // still be the tab just left while a switch is looked up). The worker's `scan-started` resets the detector's
-    // count (popup/popup.js), as its own Scan page press does.
-    tools ? button('scan', COPY.top.scan, 'sec sm', async () => {
-      pre.back = pre.screen; pre.screen = 'scan'; render();
-      const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-      if (tab?.id != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'scan', tabId: tab.id })).catch(() => undefined);
-    }) : null,
     tools ? el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': 'history', title: COPY.history.open, 'aria-label': COPY.history.open, onclick: () => { pre.screen = 'history'; void loadHistory(); render(); } }, icon('history')) : null,
-    tools ? cog() : null,
+    more,
+    tools || back ? cog() : null,
   );
 }
 
+/** Slop check is the screen shown. */
+/** The home of tools: signed out, or signed in to an account without Pro, whose Journeys tile is Get Pro. */
+const toolsHome = (shown = screen()) => shown === 'signed-out' || shown === 'not-pro';
+const onSlop = () => toolsHome() && pre.out === 'slop';
+/**
+ * The detector's two settings (panel.html, worked by popup/popup.js): in the cog on Slop check, under the list on the
+ * other screens that show Scan. The same elements, moved.
+ */
+const prefs = [...(document.querySelectorAll?.('#scan-prefs > .pref') ?? [])];
+for (const control of prefs.flatMap((pref) => [...pref.querySelectorAll('button')])) control.dataset.act = control.id; // keeps its focus in a redraw
+
+/** The cog's name: nothing says Account where there is none. */
+const cogName = () => (onSlop() ? COPY.account.settings : account === null ? COPY.account.noAccount : COPY.account.title);
 /** The cog, and the account popover under it while open. */
 const cog = () => [
-  el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': 'settings', title: COPY.account.title, 'aria-label': COPY.account.title, 'aria-haspopup': 'dialog', 'aria-expanded': pre.menu ? 'true' : 'false', 'aria-controls': pre.menu ? 'account-menu' : undefined, onclick: () => { if (pre.menu) closeMenu(); else openMenu(); } }, icon('cog')),
+  el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': 'settings', title: cogName(), 'aria-label': cogName(), 'aria-haspopup': 'dialog', 'aria-expanded': pre.menu ? 'true' : 'false', 'aria-controls': pre.menu ? 'account-menu' : undefined, onclick: () => { if (pre.menu) closeMenu(); else openMenu(); } }, icon('cog')),
   ...(pre.menu ? accountMenu() : []),
 ];
 
 /**
- * Where "Having problems?" sends the person: a new issue on the extension's own repository, which is public: it
+ * Where "Report an issue" sends the person: a new issue on the extension's own repository, which is public: it
  * carries the extension's version and nothing else of the person or their journeys.
  */
 const helpUrl = () => `https://github.com/pbakaus/impeccable/issues/new?${new URLSearchParams({ body: `Extension version: ${chrome.runtime.getManifest?.()?.version ?? 'unknown'}\n\n` })}`;
 /**
- * The account, in a popover under the cog: who is signed in, the way to report a problem, and Sign out last; signed
- * out, the way to report a problem alone. A click outside it, Esc, or the cog again closes it.
+ * The account, in a popover under the cog: who is signed in, Report an issue, and Sign out last; on every screen
+ * before Pro, Report an issue alone, under the detector's settings on Slop check. A click outside it, Esc, or the cog again closes it.
  */
 function accountMenu() {
-  const signedIn = account?.signedIn === true;
+  const signedIn = account?.signedIn === true && account.pro !== false;
   return [
     el('div', { class: 'acct-scrim', 'aria-hidden': true, onclick: () => closeMenu() }),
-    el('div', { class: 'acct', id: 'account-menu', role: 'dialog', 'aria-label': COPY.account.title },
+    el('div', { class: `acct${onSlop() ? ' has-prefs' : ''}`, id: 'account-menu', role: 'dialog', 'aria-label': cogName() },
       signedIn && account.email ? el('p', { class: 'acct-who' }, el('small', { text: COPY.account.signedIn }), el('b', { 'data-email': true, text: account.email }),
         account.planLine ? el('small', { class: 'acct-plan', text: account.planLine }) : null) : null,
-      signedIn ? button('your-personas', COPY.yours.title, 'sec full', openYours) : null,
-      el('button', { class: 'btn btn-sec full', type: 'button', 'data-act': 'help',
-        onclick: () => { void chrome.tabs.create({ url: helpUrl(), active: true }).catch(() => undefined); closeMenu(); } },
-      COPY.account.help),
+      onSlop() ? prefs : null,
+      signedIn && screen() !== 'personas' ? button('your-personas', COPY.yours.title, 'sec full', openYours) : null,
+      // The sites the person's own agent may always use, kept in Options: signed in with Pro, in a build that carries the agent.
+      signedIn && account.pro === true && BUILD.agent ? button('agent-sites', COPY.account.sites, 'sec full', () => { void Promise.resolve(chrome.runtime.openOptionsPage?.()).catch(() => undefined); closeMenu(); }) : null,
+      button('help', COPY.account.help, 'sec full', () => { void chrome.tabs.create({ url: helpUrl(), active: true }).catch(() => undefined); closeMenu(); }),
       signedIn ? button('sign-out', COPY.account.signOut, 'sec full', () => { void signOut(); }) : null),
   ];
 }
-/** Opens the account popover, focus on its first button (Your personas, signed in; else Having problems?). */
+/** Opens the account popover, focus on its first control (a setting on Slop check; Your personas, signed in; else Report an issue). */
 function openMenu() {
   pre.menu = true;
   render();
-  (app.querySelector('[data-act="your-personas"]') ?? app.querySelector('[data-act="help"]'))?.focus();
+  (app.querySelector('.acct [aria-checked="true"]') ?? app.querySelector('[data-act="your-personas"]') ?? app.querySelector('[data-act="help"]'))?.focus();
 }
 /** Closes it; focus goes back to the cog. */
 function closeMenu() {
@@ -287,163 +315,577 @@ function scanBox() {
   box.hidden = false;
   return el('div', { class: 'scan-wrap' }, box);
 }
-/** Above Scan on the screens before Pro: the page it is on, and (signed out) the cog for a way to report a problem. */
-const scanTop = ({ withCog = false } = {}) => el('div', { class: 'top' },
+/**
+ * The front tab is a page no extension can read, as the detector has it (popup/popup.js `blocked`), shown or not. Every
+ * check then shows the detector's own Open a web page in place of its results, and starts by itself on the next page.
+ */
+const unread = () => document.getElementById('panel-scan')?.dataset?.state === 'blocked';
+let wasUnread = false;
+function reachable() {
+  if (unread() === wasUnread) return;
+  wasUnread = !wasUnread;
+  const start = { check: runCheck, focus: openFocus, heat: openHeat }[toolsHome() ? outLens() : null];
+  if (!start) return;
+  if (wasUnread) park();
+  render();
+  if (!wasUnread) void start();
+}
+/** The top row on the screens before Pro: the page it is on, and the cog for Report an issue. */
+const scanTop = () => el('div', { class: 'top' },
   hostOf(hereUrl) ? el('span', { class: 'where' }, COPY.top.walking, ' ', el('b', { text: hostOf(hereUrl) })) : null,
-  el('span', { class: 'grow' }), withCog ? cog() : null);
-/** The screens that show Scan: its own, and every one before Pro, where it leads as the popup's did. */
-const SCANS = new Set(['scan', 'signed-out', 'not-pro', 'terminal']);
+  el('span', { class: 'grow' }), cog());
+/** The screens that show the detector or the home of tools. */
+const SCANS = new Set(['signed-out', 'not-pro', 'terminal']);
 
-/**
- * Scan, from the home's tools, with the way back. Signed in, it has three lenses (REN-2750): Design (the detector),
- * Alignment (the align instrument) and Views (the pixel views of what is on screen). Only this screen has them, so no
- * screen before sign-in shows either of the last two at all.
- */
-const LENSES = ['design', 'alignment', 'views'];
-/** Leaving Alignment or Views takes its marks or its view off the page. */
+/** Leaving a check takes its marks, look or colors off the page. */
 function leaveLens() {
-  if (aligned || pre.lens === 'alignment') leaveAlign();
-  if (viewed || pre.lens === 'views') leaveViews();
-  pre.lens = 'design';
+  if (checked) leaveCheck();
+  if (focus) leaveFocus();
+  if (heat) leaveHeat();
 }
-function scan() {
-  const back = () => { leaveLens(); pre.screen = pre.back ?? 'home'; render(); };
-  const lens = pre.lens ?? 'design';
-  return [
-    el('div', { class: 'top' }, button('back', COPY.top.back, 'sec sm', back), el('span', { class: 'grow' }), hostOf(hereUrl) ? el('span', { class: 'where' }, el('b', { text: hostOf(hereUrl) })) : null),
-    el('div', { class: 'seg lens', role: 'group', 'aria-label': COPY.top.scan }, LENSES.map((to) => el('button', {
-      type: 'button', 'data-act': `lens-${to}`, 'aria-pressed': lens === to ? 'true' : 'false',
-      onclick: () => { if (lens === to) return; leaveLens(); pre.lens = to; render(); if (to === 'alignment') void checkAlign(); if (to === 'views') void drawViews(); },
-    }, COPY.lens[to]))),
-    lens === 'alignment' ? alignBox() : lens === 'views' ? viewsBox() : scanBox(),
-  ];
+/** A copy Chrome won't update (loaded from the app's download): one quiet line when a newer one is out, opening the link it was drawn with. */
+function updateLine() {
+  const link = account?.update?.link;
+  drawnUpdate = link ?? null;
+  return link ? el('p', { class: 'line task', 'data-update': '' }, `${COPY.update.line} `,
+    el('a', { href: link, onclick: (event) => { event.preventDefault(); void chrome.tabs.create({ url: link, active: true }).catch(() => undefined); } }, COPY.update.get)) : null;
 }
 
-/* ------------------------------ alignment (REN-2750) ------------------------------ */
+/* ------------------------------ align check (REN-3110) ------------------------------ */
 
 /**
- * The Alignment lens: `{ tab, state, measurement, why }`, state `checking`, `found`, `clean` or `failed`. Opening it
- * checks the front tab at once, as Scan scans; the page then marks only its edges that are off (content/align-overlay.js),
- * and a row hovered or focused dims the page around that one miss and magnifies it.
+ * Align check: `{ tab, url, page, state, rows, missed }`, state `checking`, `found`, `clean` or `failed`. One list in page
+ * order of what align and optical found (background/service-worker.js `checkTab`, without the detector), on a page of its
+ * own (`alignPage`), with gold marks on the page.
  */
-let aligned = null;
-let alignTurn = 0;
+/** Signed out, a check that fails on a page still loading goes on showing as at work (`held`): it runs again once the page has loaded. */
+const stillLoading = () => pageLoading && toolsHome();
+let checked = null;
+let checkTurn = 0;
+/**
+ * A page that changes its own address says it has loaded at once, before it has drawn: a check waits until this long after
+ * the address moved (`movedAt`), as Slop check does (popup/popup.js). `working` shows it as at work meanwhile.
+ */
+const SETTLE_MS = 700;
+let movedAt = 0;
+async function settle(working) {
+  const left = () => movedAt + SETTLE_MS - Date.now();
+  if (left() <= 0) return;
+  working();
+  render();
+  while (left() > 0) await new Promise((done) => { setTimeout(done, left()); });
+}
+/** Another tab is in front than a check's own, or, for one that found none, than the one the panel had then (`seen`). */
+const elsewhere = ({ tab, seen }) => here !== undefined && (tab ?? seen) !== here;
+/**
+ * The tab this panel belongs to (walks/toolbar.js opens it on one tab alone, and names it in the address). Another tab in front hides the panel,
+ * so a check open in it goes off its page and draws on no other; with its tab back in front, it is on again.
+ */
+let ownTab = Number(params.get('tab')) || null;
+const aside = (id = here) => ownTab !== null && id !== ownTab;
+let wasAside = false;
+function turned() {
+  if (aside() === wasAside) return;
+  wasAside = !wasAside;
+  const start = { check: runCheck, focus: openFocus, heat: openHeat }[toolsHome() ? outLens() : null];
+  if (!start) return;
+  if (wasAside) park(); else void start();
+}
+/** What a check drew goes off the page until it is started again. Squint, Notan and Heat map each keep whether they were on. */
+function park() {
+  leaveCheck();
+  focusTurn += 1;
+  const looked = focus?.port;
+  if (focus) Object.assign(focus, { port: null, picks: {}, copied: null });
+  looked?.disconnect();
+  heatTurn += 1;
+  heatWork += 1;
+  const heated = heat?.port;
+  if (heat) heat = { ...heat, state: 'drawing', port: null, over: null, pick: null, copied: null };
+  heated?.disconnect();
+}
 
-async function checkAlign() {
-  const turn = ++alignTurn;
-  // A new check starts from a clean page: the last one's marks go, so a check that fails never leaves old fixes shown.
-  if (aligned?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-clear', tabId: aligned.tab })).catch(() => undefined);
+async function runCheck() {
+  if (unread() || aside()) return;
+  const turn = ++checkTurn;
+  alignCards?.letGo(true);
+  if (checked?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-clear', tabId: checked.tab })).catch(() => undefined);
+  await settle(() => { checked = { tab: null, state: 'checking' }; });
+  if (turn !== checkTurn) return;
+  const loads = pageLoads;
   const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-  if (turn !== alignTurn) return;
-  if (tab?.id == null) { aligned = { tab: null, state: 'failed' }; render(); return; }
-  // `page`: the panel's own idea of the page (`hereUrl`, which follows navigations), so another page is noticed.
-  aligned = { tab: tab.id, url: tab.url ?? hereUrl, page: pageOf(hereUrl), state: 'checking' };
+  if (turn !== checkTurn || aside(tab?.id)) return;
+  if (tab?.id == null) { checked = { tab: null, seen: here, page: pageOf(hereUrl), state: 'failed' }; render(); return; }
+  // `seen` and `page`: the panel's own idea of the tab and page in front, so a move is noticed by what the panel hears
+  // (Chrome's front tab can be ahead of it at the press).
+  checked = { tab: tab.id, seen: here, url: tab.url ?? hereUrl, page: pageOf(hereUrl), state: 'checking' };
   render();
-  const answer = await Promise.resolve(chrome.runtime.sendMessage({ action: 'align', tabId: tab.id })).catch(() => null);
-  if (turn !== alignTurn) return;
-  if (answer?.ok !== true || !answer.measurement) { aligned = { ...aligned, state: 'failed' }; render(); return; }
-  const findings = answer.measurement.findings ?? [];
-  aligned = { ...aligned, state: findings.length ? 'found' : 'clean', measurement: answer.measurement };
+  const answer = await Promise.resolve(chrome.runtime.sendMessage({ action: 'check', tabId: tab.id, design: false })).catch(() => null);
+  if (turn !== checkTurn) return;
+  // The page loaded while it was checked, which can cut a part of the check short: once more, on the page as it is now.
+  if (loads !== pageLoads && (answer?.ok !== true || answer.missed?.length)) { void runCheck(); return; }
+  const failed = answer?.ok !== true || !Array.isArray(answer.rows);
+  if (failed && stillLoading()) { checked.held = true; return; }
+  if (failed) { checked = { ...checked, state: 'failed', why: answer?.why ?? '' }; render(); return; }
+  await removed?.load();
+  if (turn !== checkTurn) return;
+  checked = { ...checked, state: answer.rows.length ? 'found' : 'clean', rows: answer.rows, missed: answer.missed ?? [] };
+  markMisses();
   render();
-  void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-show', tabId: tab.id, measurement: answer.measurement })).catch(() => undefined);
 }
 
-/** Off the page: leaving the lens, the screen, or the tab takes its marks away. */
-function leaveAlign() {
-  alignTurn += 1;
-  if (aligned?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-clear', tabId: aligned.tab })).catch(() => undefined);
-  aligned = null;
+function leaveCheck() {
+  checkTurn += 1;
+  alignCards?.render(alignList, [], [], alignActions);
+  if (checked?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-clear', tabId: checked.tab })).catch(() => undefined);
+  checked = null;
 }
 
-/** A row's miss, alone on the page: asked for a moment after the pointer or focus settles, as a capture is not free. */
-let focusFor = null;
-function focusMiss(index) {
-  clearTimeout(focusFor);
-  focusFor = setTimeout(() => { if (aligned?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-focus', tabId: aligned.tab, index })).catch(() => undefined); }, 120);
-}
-function blurMiss() {
-  clearTimeout(focusFor);
-  if (aligned?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-blur', tabId: aligned.tab })).catch(() => undefined);
+function checkBox() {
+  // Opened, or another tab or page in front: a check of its own, never the old page's list.
+  const moved = checked && checked.state !== 'checking' && (checked.seen !== here || pageOf(hereUrl) !== checked.page);
+  if (moved || !checked) { checked = { ...(checked ?? {}), state: 'checking', rows: null }; queueMicrotask(() => void runCheck()); }
+  const { state } = checked;
+  if (state === 'found' || state === 'clean') return alignPage();
+  return el('div', { class: 'align check', 'data-state': state }, state === 'checking' ? null : [
+    el('h2', { class: 'scan-hd align-hd', role: 'status', 'aria-live': 'polite', text: COPY.check.failed(checked.why) }),
+    el('div', { class: 'align-acts' }, el('span', { class: 'grow' }), button('check-again', COPY.check.again, 'quiet', () => { void runCheck(); })),
+  ]);
 }
 
-/** A page, apart from its fragment: a jump within it keeps the check, another page does not. */
-const pageOf = (url) => String(url ?? '').split('#')[0];
+/**
+ * Align check's page, signed out: its question, how many things to fix with Copy, and a card for each kind of miss
+ * (issue-cards.js, as Slop check's), in two groups. A part of the check that couldn't run has no group, and nothing here
+ * says it was checked.
+ */
+const ALIGN_PARTS = ['alignment', 'optical'];
+const alignList = el('div', { class: 'findings-list' });
+const alignCards = globalThis.ImpeccableIssueCards?.create({
+  heads: COPY.alignCheck.heads, where: COPY.alignCheck.where, pick: COPY.alignCheck.pick,
+  words: Object.fromEntries(Object.entries(COPY.alignCheck.cards).map(([card, { now, gain }]) => [card, { draw: ALIGN_PAIRS[card], box: ALIGN_BOX, now, gain }])),
+  group: (rows) => (rows.length ? ALIGN_PARTS.filter((part) => !checked?.missed?.includes(part)).map((part) => {
+    const { name, clean } = COPY.alignCheck.groups[part];
+    // Found, and all of it removed from the list: no group, as it doesn't line up by that.
+    const found = checked.rows.some(({ kind }) => kind === part);
+    const rules = Object.entries(COPY.alignCheck.cards).filter(([, card]) => card.part === part).map(([type, card]) => ({ type, name: card.name,
+      items: rows.flatMap((row) => (row.miss.card === type ? [{ selector: row.where, label: COPY.alignCheck.place(row.miss), index: row.n - 1 }] : [])) })).filter(({ items }) => items.length);
+    return { key: part, label: name, count: rules.reduce((sum, { items }) => sum + items.length, 0), none: found ? '' : clean, rules };
+  }).filter(({ none, rules }) => none || rules.length) : []),
+});
+/** How a card lights its place on the page: pointed at (`peek`), selected (`held`), or null for nothing. All the page's side of it is content/align-overlay.js. */
+function lightMiss(index, as) {
+  if (checked?.tab == null) return;
+  void Promise.resolve(chrome.runtime.sendMessage(as ? { action: 'align-focus', tabId: checked.tab, index, as } : { action: 'align-blur', tabId: checked.tab })).catch(() => undefined);
+}
+/** The findings taken off the list, kept for the page (issue-cards.js `removed`). `kept`: the rows still on it. */
+const removed = globalThis.ImpeccableIssueCards?.removed;
+// Slop check's are said in the same words (popup/popup.js, which can't import them).
+if (removed) Object.assign(removed, { words: COPY.removed, left: COPY.alignCheck.left });
+const isRemoved = ({ miss }) => removed?.has('align', checked.url, miss) === true;
+const kept = () => checked.rows.filter((row) => !isRemoved(row));
+/** The page's marks are of what is on the list. */
+function markMisses() {
+  void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-marks', tabId: checked.tab, without: checked.rows.flatMap((row) => (isRemoved(row) ? [row.n - 1] : [])) })).catch(() => undefined);
+}
+async function takeOff(rows, back = false) {
+  const at = checked;
+  await removed.set('align', at.url, rows.map(({ miss }) => miss), back);
+  if (checked !== at) return;
+  markMisses();
+  render();
+}
+/** A mark pointed at, or pressed, on the page: its card opens on it, and it is lit as from here. */
+let markPointed = false;
+function pointMark({ index, pick }) {
+  const row = checked.rows[index];
+  markPointed = !!row;
+  const here = (item) => item.index === index;
+  if (!row) { alignCards.reveal(null); alignCards.leave(); } else if (pick) alignCards.choose(row.miss.card, here); else alignCards.reveal(row.miss.card, here, true);
+}
+const alignActions = {
+  remove: { words: COPY.removed, run: (items, _type, back) => takeOff(items.map(({ index }) => checked.rows[index]), back) },
+  onLight: (selector, as, item) => lightMiss(item?.index, selector === null ? null : as),
+  onCopy: (type) => copyMisses(kept().filter(({ miss }) => miss.card === type)),
+};
+let sayAlign = null;
+async function copyMisses(rows) {
+  try { await navigator.clipboard.writeText(COPY.alignCheck.forAgent(checked.url, rows)); } catch { sayAlign?.('uncopied'); return false; }
+  return true;
+}
 
-function alignBox() {
-  // Another tab came to the front, or this one went to another page: a check of its own (checkAlign clears the
-  // last one's marks first), never the old page's fixes.
-  const moved = aligned && aligned.tab !== null && aligned.state !== 'checking'
-    && ((here !== undefined && aligned.tab !== here) || pageOf(hereUrl) !== aligned.page);
-  if (moved) { aligned = { ...aligned, state: 'checking', measurement: null }; queueMicrotask(() => void checkAlign()); }
-  const state = aligned?.state ?? 'checking';
-  const findings = aligned?.measurement?.findings ?? [];
-  const head = { checking: COPY.align.checking, found: COPY.align.off(findings.length), clean: COPY.align.clean, failed: COPY.align.failed }[state];
-  const copy = button('align-copy', COPY.align.copy, 'gold full', async () => {
-    try { await navigator.clipboard.writeText(COPY.align.forAgent(aligned.url, findings)); } catch { return; }
-    copy.textContent = COPY.align.copied;
-    setTimeout(() => { copy.textContent = COPY.align.copy; }, 1600);
+function alignPage() {
+  const words = COPY.alignCheck;
+  const rows = kept();
+  const n = rows.length;
+  const off = checked.rows.filter(isRemoved);
+  const again = button('check-again', words.again, 'sec', () => { void runCheck(); });
+  const next = el('div', { class: `fc-next${n ? ' has' : ''}` });
+  if (n) {
+    const how = el('p', { class: 'ac-how', role: 'status', text: words.how(n) });
+    const copy = button('check-copy', words.copy(n), 'gold', async () => { if (await copyMisses(rows)) sayAlign('copied'); });
+    let back = null;
+    sayAlign = (said) => {
+      clearTimeout(back);
+      how.textContent = said === 'copied' ? words.paste : said === 'uncopied' ? words.uncopied : words.how(n);
+      how.classList.toggle('bad', said === 'uncopied');
+      copy.textContent = said === 'copied' ? words.copied : words.copy(n);
+      if (said) back = setTimeout(sayAlign, 2600);
+    };
+    next.append(el('b', { role: 'status', text: words.found(n) }), how, copy);
+  } else {
+    sayAlign = null;
+    const ran = ALIGN_PARTS.filter((part) => !checked.missed.includes(part));
+    const { clean, checked: done } = ran.length === 1 ? words.groups[ran[0]] : words;
+    next.append(el('div', { class: 'fc-idle', role: 'status' }, el('span', { class: 'ac-ok' }, icon('check')), el('b', { text: off.length ? words.left : clean }), el('p', { text: done })));
+  }
+  const held = alignList.contains?.(document.activeElement) ? document.activeElement : null;
+  alignCards?.render(alignList, rows, [], alignActions, off, checked.rows);
+  // A redraw of the screen takes the list out of it and puts it back.
+  if (held) queueMicrotask(() => { if (held.isConnected) held.focus({ preventScroll: true }); });
+  const [first, second, marked] = words.question;
+  return el('div', { class: 'fc ac', 'data-state': checked.state },
+    el('h2', { class: 'fc-goal' }, first, el('br'), second, el('em', { text: marked })), next, again, n || off.length ? alignList : null);
+}
+
+/** A jump within a page keeps its check; another page does not, nor an app's own route (shared/findings-report.js). */
+const { pageOf } = globalThis.ImpeccableReport;
+
+/* ------------------------------ squint and notan test ------------------------------ */
+
+/**
+ * Squint test and Notan test: the whole page seen through the look the screen is (`focusLook`), from the moment it
+ * opens (content/focus-overlay.js). `{ tab, path, state, view, last, port, tones }`: state `opening`, `on` or `failed`;
+ * `view` the look held on the page, null for the page as it is, and `last` the one to go back to; `port` holds it there,
+ * and closing it takes it off. `tones` are Notan's cut-offs, of the page at `path`.
+ * While a look is on, a click on the page picks what it is about, one for each look (`picks`): the page sends what it is
+ * over the port, and says when it has gone. `copied`: how the last press of Copy went, until something else happens.
+ */
+let focus = null;
+let focusTurn = 0;
+/** Draws the look's screen as it now is. */
+let drawFocus = null;
+let focusCopied = null;
+/** As content/select.js has it. */
+const pathOf = (url) => pageOf(url).replace(/\?[^#]*/, '');
+/** The look of the screen that is open: Notan test's, else Squint test's. */
+const focusLook = () => (pre.out === 'notan' ? 'notan' : 'squint');
+
+async function openFocus() {
+  if (unread() || aside()) return;
+  const turn = ++focusTurn;
+  const loads = pageLoads;
+  const was = focus;
+  was?.port?.disconnect();
+  focus = { tab: null, seen: here, path: pathOf(hereUrl), state: 'opening', view: was ? was.view : focusLook(), last: focusLook(), port: null, tones: null, picks: {}, copied: null };
+  drawFocus?.();
+  if (was?.state === 'failed') render();
+  const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
+  if (turn !== focusTurn || aside(tab?.id)) return;
+  focus.tab = tab?.id ?? null;
+  const answer = tab?.id == null ? null : await Promise.resolve(chrome.runtime.sendMessage({ action: 'focus', tabId: tab.id })).catch(() => null);
+  if (turn !== focusTurn) return;
+  if (!answer?.ok) {
+    if (loads !== pageLoads) { void openFocus(); return; }
+    focus.state = 'failed';
+    render();
+    return;
+  }
+  const port = chrome.tabs.connect(tab.id, { name: 'impeccable-focus', frameId: 0 });
+  port.onMessage?.addListener((msg) => {
+    if (focus?.port !== port || !['squint', 'notan'].includes(msg?.look)) return;
+    setPick(msg.look, msg.pick ?? null);
   });
-  return el('div', { class: 'align', 'data-state': state },
-    el('h2', { class: 'scan-hd align-hd', role: 'status', 'aria-live': 'polite', text: head }),
-    state === 'found' ? el('ul', { class: 'align-rows' }, findings.map((f, i) => el('li', {
-      tabindex: '0', 'data-miss': String(i),
-      onmouseenter: () => focusMiss(i), onmouseleave: blurMiss, onfocus: () => focusMiss(i), onblur: blurMiss,
-    }, el('span', { class: 'align-name', text: f.subject?.label || f.subject?.selector || '' }),
-    el('span', { class: 'align-sel', text: f.fix?.selector ?? f.subject?.selector ?? '' }),
-    el('span', { class: 'align-fix', text: `${f.fix?.px ?? f.measure?.value}px ${COPY.align.arrow[f.fix?.direction] ?? ''}` })))) : null,
-    state === 'found' ? copy : null,
-    state === 'checking' ? null : el('div', { class: 'align-acts' }, el('span', { class: 'grow' }), button('align-again', COPY.align.again, 'quiet', () => { void checkAlign(); })),
-  );
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (focus?.port !== port) return;
+    // The page went, and what was picked on it. The next one opens it as it finishes loading, or now if it already has.
+    focus.port = null;
+    focus.picks = {};
+    focus.copied = null;
+    drawFocus?.();
+    if (loads !== pageLoads) void openFocus();
+  });
+  Object.assign(focus, { state: 'on', port, tones: answer.tones });
+  lookOver();
 }
 
-/* ------------------------------ views (REN-2750) ------------------------------ */
+/** The look on the page as the panel has it. Notan on another page than its cut-offs are of finds that page's own. */
+function lookOver() {
+  if (!focus?.port) return;
+  const { view } = focus;
+  if (view === 'notan' && focus.path !== pathOf(hereUrl)) { void openFocus(); return; }
+  focus.port.postMessage({ view, tones: focus.tones });
+}
+
+/** What a look's click picked on the page, or null: nothing any more. */
+function setPick(look, pick) {
+  focus.picks[look] = pick;
+  focus.copied = null;
+  drawFocus?.(true);
+}
+function unpick() {
+  const look = focusLook();
+  if (!focus?.picks[look]) return;
+  focus.port?.postMessage({ clear: look });
+  setPick(look, null);
+}
+async function copyPick() {
+  const look = focusLook();
+  const pick = focus?.picks[look];
+  if (!pick) return;
+  const said = await navigator.clipboard.writeText(COPY.focus.forAgent(pageOf(hereUrl), look, pick)).then(() => 'copied', () => 'uncopied');
+  if (focus?.picks[look] !== pick) return;
+  focus.copied = said;
+  drawFocus?.();
+  clearTimeout(focusCopied);
+  if (said === 'copied') focusCopied = setTimeout(() => { if (focus?.copied === 'copied') { focus.copied = null; drawFocus?.(); } }, 2600);
+}
+// Esc takes back the pick, here as on the page. The cog's menu, open over it, has Esc first.
+document.addEventListener?.('keydown', (event) => { if (event.key !== 'Escape' || pre.menu) return; if (focus) unpick(); if (heat) unheat(); }, true);
+
+function leaveFocus() {
+  focusTurn += 1;
+  focus?.port?.disconnect();
+  focus = drawFocus = null;
+}
 
 /**
- * The Views lens: `{ tab, page, state, views }`, state `drawing`, `drawn` or `failed`. Opening it draws the three pixel
- * views of what the front tab shows (the core draws them, as the CLI's shot does); hovering or focusing one lays it over
- * the page (content/views-overlay.js), and leaving it takes it off.
+ * The box under a check that asks for a click on the page (Squint test, Notan test, Heat map): what to click, or what was, with its
+ * request. Answers how to draw it, which it does again only when it says something else: `what` it is about (a new one
+ * comes in with a move), the `pick` if there is one and what it `says`, how the last press of Copy went (`copied`), else
+ * what to `ask` and `how`. `rest`: a button that is always there, for the focus of one that goes.
  */
-let viewed = null;
-let viewsTurn = 0;
+function pickBox(next, box, rest, name, onCopy, onClear) {
+  const words = COPY.focus;
+  let drawn = null;
+  let was = null;
+  return ({ what, pick, says, copied, ask, how }) => {
+    const about = JSON.stringify(what);
+    const now = JSON.stringify([about, says, copied]);
+    if (now === drawn) return;
+    const same = drawn !== null && was === about;
+    drawn = now;
+    was = about;
+    const held = next.contains?.(document.activeElement) ? document.activeElement.dataset.act : null;
+    next.classList.toggle('has', !!pick);
+    next.classList.toggle('in', false);
+    if (pick) {
+      const clear = el('button', { class: 'fc-x', type: 'button', 'data-act': `${name}-clear`, 'aria-label': words.clear, title: words.clear, onclick: onClear }, icon('close'));
+      const title = pick.text ? `“${pick.text}”` : pick.kind;
+      next.replaceChildren(el('div', { class: 'fc-who' }, pick.text ? el('small', { text: pick.kind }) : null, el('b', { title, text: title }), clear),
+        el('p', { class: 'fc-msg', text: copied === 'copied' ? words.paste : copied === 'uncopied' ? words.uncopied : says }),
+        button(`${name}-copy`, copied === 'copied' ? words.copied : words.copy, 'gold', () => { void onCopy(); }));
+    } else {
+      const idle = el('div', { class: 'fc-idle' }, el('b', { text: ask }), how ? el('p', { text: how }) : null);
+      idle.insertAdjacentHTML?.('afterbegin', POINT);
+      next.replaceChildren(idle);
+    }
+    if (!same && box.classList.contains('moves')) { void next.offsetWidth; next.classList.toggle('in', true); }
+    if (held) (next.querySelector(`[data-act="${held}"]`) ?? rest).focus({ preventScroll: true });
+  };
+}
 
-async function drawViews() {
-  const turn = ++viewsTurn;
-  if (viewed?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'views-clear', tabId: viewed.tab })).catch(() => undefined);
+/** Did you know?, under a check's box: its picture, the fact, who says it, and what it means for their page. */
+function knowCard(pair, { fact, by, link, role, ours }) {
+  const words = COPY.focus;
+  const picture = el('div', { class: 'fc-pict', 'aria-hidden': 'true' }, el('div', { class: 'fc-lab' }, el('b', { text: words.stands }), el('span', { text: words.lost })));
+  picture.insertAdjacentHTML?.('afterbegin', pair);
+  return el('section', { class: 'fc-know', 'aria-labelledby': 'fc-know' }, el('h2', { id: 'fc-know', text: words.know }),
+    el('div', { class: 'fc-why' }, picture, el('div', { class: 'fc-say' }, el('strong', { text: fact }),
+      el('span', { class: 'fc-by' }, el('a', { href: link, target: '_blank', rel: 'noreferrer', text: by }), role), el('p', { text: ours }))));
+}
+
+/**
+ * How a check that asks opens: its one question, a Yes that ends at "You're good." and a No, in gold, that runs down to
+ * what to select (panel.css draws the dotted lines and arrows).
+ */
+function askFlow({ question, marked: part, step, stepMarked }) {
+  const words = COPY.focus;
+  const marked = (tag, cls, text, em) => { const [before, after] = text.split(em); return el(tag, { class: cls }, before, el('em', { text: em }), after); };
+  return [marked('h1', 'fc-goal', question, part),
+    el('div', { class: 'fc-flow' }, el('i', { class: 'fc-down', 'aria-hidden': 'true' }),
+      el('p', { class: 'fc-yes' }, el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-tag', text: words.yes }), el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-good', text: words.good })),
+      el('span', { class: 'fc-tag fc-no', text: words.no })),
+    marked('h2', 'fc-goal fc-step', step, stepMarked)];
+}
+
+function focusBox() {
+  // Another tab came to the front: the look goes there, or is tried there if it failed.
+  if (focus && elsewhere(focus)) queueMicrotask(() => { if (focus && elsewhere(focus)) void openFocus(); });
+  if (focus?.state === 'failed') {
+    return el('div', { class: 'views', 'data-state': 'failed' }, el('h2', { class: 'scan-hd views-hd', role: 'status', text: COPY.views.failed }),
+      el('div', { class: 'align-acts' }, el('span', { class: 'grow' }), button('focus-again', COPY.home.retry, 'quiet', () => { void openFocus(); })));
+  }
+  const words = COPY.focus;
+  const look = focusLook();
+  const off = button('focus-off', '', 'sec', () => { focus.view = focus.view ? null : focus.last; paint(); });
+  const next = el('div', { class: 'fc-next', 'aria-live': 'polite' });
+  const box = el('div', { class: 'fc asks' }, ...askFlow(words[look]), next, knowCard(PAIRS[look], words[look].why), off);
+  const drawNext = pickBox(next, box, off, 'focus', copyPick, unpick);
+  const draw = () => {
+    const seen = focus ? focus.view : look;
+    off.textContent = seen ? words.hide : words.show;
+    const pick = focus?.picks?.[look];
+    drawNext({ what: [look, pick ?? !!seen], pick, says: words[look].next, copied: focus?.copied, ask: words.click, how: seen ? null : words.off });
+  };
+  const paint = () => { box.classList.add('moves'); if (focus) focus.copied = null; draw(); lookOver(); };
+  drawFocus = (moves) => { if (moves) box.classList.add('moves'); draw(); };
+  draw();
+  return box;
+}
+
+/* ------------------------------ heat map ------------------------------ */
+
+/**
+ * Heat map, signed out: how strongly each part of what is on screen stands out, in colors over the page
+ * (content/heat-overlay.js), from the moment it opens. `{ tab, state, on, port, stale, over, pick, copied }`: state
+ * `drawing`, `drawn` or `failed`; `port` holds it on the page, and closing it takes it off; `stale`, the page moved while it
+ * was off. `over` and `pick` are what the pointer is on and what was clicked there, each with its score `t`, 0 to 1, and
+ * that score's color.
+ */
+let heat = null;
+let heatTurn = 0;
+let heatWork = 0;
+let drawHeat = null;
+
+async function openHeat() {
+  if (unread() || aside()) return;
+  const turn = ++heatTurn;
+  const loads = pageLoads;
+  const was = heat;
+  heat = { tab: null, seen: here, state: 'drawing', on: was?.on ?? true, port: null, stale: false, over: null, pick: null, copied: null };
+  was?.port?.disconnect();
+  render();
   const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-  if (turn !== viewsTurn) return;
-  if (tab?.id == null) { viewed = { tab: null, state: 'failed' }; render(); return; }
-  viewed = { tab: tab.id, page: pageOf(hereUrl), state: 'drawing' };
-  render();
-  const answer = await Promise.resolve(chrome.runtime.sendMessage({ action: 'views', tabId: tab.id })).catch(() => null);
-  if (turn !== viewsTurn) return;
-  viewed = answer?.ok === true && answer.views?.length ? { ...viewed, state: 'drawn', views: answer.views } : { ...viewed, state: 'failed' };
+  if (turn !== heatTurn || aside(tab?.id)) return;
+  heat.tab = tab?.id ?? null;
+  const answer = tab?.id == null ? null : await Promise.resolve(chrome.runtime.sendMessage({ action: 'heat-open', tabId: tab.id })).catch(() => null);
+  if (turn !== heatTurn) return;
+  if (!answer?.ok) { if (loads !== pageLoads) void openHeat(); else failHeat(); return; }
+  const port = chrome.tabs.connect(tab.id, { name: 'impeccable-heat', frameId: 0 });
+  heat.port = port;
+  port.onMessage?.addListener((msg) => {
+    if (heat?.port !== port) return;
+    if ('over' in msg) heat.over = msg.over;
+    if ('pick' in msg) {
+      // The same one at another score, as the page moved: how Copy went stands.
+      if (msg.pick?.selector !== heat.pick?.selector) heat.copied = null;
+      heat.pick = msg.pick;
+    }
+    drawHeat?.(true);
+  });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (heat?.port !== port) return;
+    // The page went. The next one is worked out as it finishes loading, or now if it already has.
+    heat = { ...heat, state: 'drawing', port: null, over: null, pick: null, copied: null };
+    heatWork += 1;
+    if (loads !== pageLoads) void openHeat(); else render();
+  });
+  port.postMessage({ on: heat.on });
+  void workHeat();
+}
+
+/** On a page still loading it goes on showing as at work: it is made again once the page has loaded. */
+function failHeat() {
+  heat.port?.disconnect();
+  heat.port = null;
+  if (stillLoading()) return;
+  heat.state = 'failed';
   render();
 }
 
-function leaveViews() {
-  viewsTurn += 1;
-  if (viewed?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'views-clear', tabId: viewed.tab })).catch(() => undefined);
-  viewed = null;
+/** What is on screen now, worked out and drawn there. The page moving meanwhile asks again as it rests, and Chrome's two captures a second are waited for. */
+async function workHeat(tries = 4) {
+  if (!heat?.port) return;
+  if (!heat.on && heat.state === 'drawn') { heat.stale = true; return; }
+  const work = ++heatWork;
+  const { port } = heat;
+  const answer = await Promise.resolve(chrome.runtime.sendMessage({ action: 'heat', tabId: heat.tab })).catch(() => null);
+  if (work !== heatWork || heat?.port !== port) return;
+  if (answer?.ok) {
+    heat.stale = false;
+    if (heat.state !== 'drawn') { heat.state = 'drawn'; render(); }
+    return;
+  }
+  // Another tab is in front: it is opened there.
+  if (answer?.why === 'moved' || answer?.why === 'hidden') return;
+  if (tries > 1) setTimeout(() => { if (work === heatWork && heat?.port === port) void workHeat(tries - 1); }, 550);
+  else failHeat();
 }
 
-const overPage = (view) => { if (viewed?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'views-show', tabId: viewed.tab, dataUrl: view.dataUrl })).catch(() => undefined); };
-const offPage = () => { if (viewed?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'views-hide', tabId: viewed.tab })).catch(() => undefined); };
+function unheat() {
+  if (!heat?.pick) return;
+  heat.port?.postMessage({ clear: true });
+  Object.assign(heat, { pick: null, copied: null });
+  drawHeat?.(true);
+}
+async function copyHeat() {
+  const pick = heat?.pick;
+  if (!pick) return;
+  const said = await navigator.clipboard.writeText(COPY.heat.forAgent(pageOf(hereUrl), pick)).then(() => 'copied', () => 'uncopied');
+  if (heat?.pick?.selector !== pick.selector) return;
+  heat.copied = said;
+  drawHeat?.();
+  clearTimeout(heat.copiedFor);
+  if (said === 'copied') heat.copiedFor = setTimeout(() => { if (heat?.copied === 'copied') { heat.copied = null; drawHeat?.(); } }, 2600);
+}
 
-function viewsBox() {
-  // Another tab or another page: its own views, never the old page's.
-  const moved = viewed && viewed.tab !== null && viewed.state !== 'drawing'
-    && ((here !== undefined && viewed.tab !== here) || pageOf(hereUrl) !== viewed.page);
-  if (moved) { viewed = { ...viewed, state: 'drawing', views: null }; queueMicrotask(() => void drawViews()); }
-  const state = viewed?.state ?? 'drawing';
-  return el('div', { class: 'views', 'data-state': state },
-    el('h2', { class: 'scan-hd views-hd', role: 'status', 'aria-live': 'polite', text: COPY.views[state] }),
-    state === 'drawn' ? el('ul', { class: 'views-grid' }, viewed.views.map((view) => {
-      const [name, line] = COPY.views.kinds[view.kind] ?? [view.kind, ''];
-      return el('li', { tabindex: '0', 'data-view': view.kind, onmouseenter: () => overPage(view), onmouseleave: offPage, onfocus: () => overPage(view), onblur: offPage },
-        el('img', { src: view.dataUrl, alt: '' }), el('b', { text: name }), el('small', { text: line }));
-    })) : null,
-    state === 'drawing' ? null : el('div', { class: 'align-acts' }, el('span', { class: 'grow' }), button('views-again', COPY.views.again, 'quiet', () => { void drawViews(); })),
-  );
+function leaveHeat() {
+  heatTurn += 1;
+  heatWork += 1;
+  const was = heat;
+  heat = drawHeat = null;
+  was?.port?.disconnect();
+}
+
+function heatBox() {
+  const words = COPY.heat;
+  drawHeat = null;
+  // Another tab came to the front: it goes there.
+  if (heat && elsewhere(heat)) queueMicrotask(() => { if (heat && elsewhere(heat)) void openHeat(); });
+  if (heat?.state === 'failed') {
+    const gone = el('div', { class: 'hm-none', 'data-state': 'failed', role: 'status' }, el('h2', { text: words.failed }), el('p', { text: words.failedHow }), button('heat-again', words.again, 'sec', () => { void openHeat(); }));
+    gone.insertAdjacentHTML?.('afterbegin', HEAT_NONE);
+    return gone;
+  }
+  if (heat?.state !== 'drawn') return el('div', { 'data-state': 'drawing' });
+  const ring = el('span', { class: 'hm-ring' });
+  const pin = el('span', { class: 'hm-pin' });
+  const how = el('a', { class: 'hm-how', href: words.page, target: '_blank', rel: 'noreferrer', 'aria-label': words.howSpoken, text: words.how });
+  how.insertAdjacentHTML?.('beforeend', OUT);
+  const key = el('div', { class: 'hm-key' }, el('div', { class: 'hm-bar', role: 'img', 'aria-label': words.bar }, ring, pin),
+    el('div', { class: 'hm-ends' }, el('span', { text: words.from }), how, el('b', { text: words.to })));
+  const next = el('div', { class: 'fc-next', 'aria-live': 'polite' });
+  const off = button('heat-off', '', 'sec', () => {
+    heat.on = !heat.on;
+    heat.copied = null;
+    heat.port?.postMessage({ on: heat.on });
+    if (heat.on && heat.stale) void workHeat();
+    draw(true);
+  });
+  const box = el('div', { class: 'fc asks hm', 'data-state': 'drawn' }, ...askFlow(words), next, key, knowCard(HEAT_PAIR, words.why), off);
+  const drawNext = pickBox(next, box, off, 'heat', copyHeat, unheat);
+  /** A mark at its place on the bar, inside the bar's round ends. One just shown starts there, without the slide. */
+  const at = (mark, t) => {
+    if (!mark.classList.contains('on')) { mark.classList.add('set'); mark.style.left = `calc(13px + (100% - 26px) * ${t.toFixed(3)})`; void mark.offsetLeft; mark.classList.remove('set'); }
+    mark.style.left = `calc(13px + (100% - 26px) * ${t.toFixed(3)})`;
+  };
+  const draw = (moves) => {
+    if (!heat) return;
+    if (moves) box.classList.add('moves');
+    const { on, over, pick, copied } = heat;
+    key.classList.toggle('off', !on);
+    if (pick) { at(pin, pick.t); pin.style.background = `rgb(${pick.color.join(' ')})`; }
+    pin.classList.toggle('on', !!pick);
+    if (on && over) at(ring, over.t);
+    ring.classList.toggle('on', !!(on && over));
+    drawNext({ what: pick ? pick.selector : on, pick, says: pick && words.next(pick), copied, ask: COPY.focus.click, how: on ? null : words.off });
+    off.textContent = on ? words.hide : words.show;
+  };
+  drawHeat = draw;
+  draw();
+  return box;
 }
 
 function button(action, text, kind = 'sec', onclick = () => act(action)) {
@@ -456,6 +898,8 @@ const picked = () => pre.personas?.[pre.pick] ?? null;
 /** Picks a persona, and with it how it sees the page and its screen, from its card: the person may change both for this journey. */
 function choose(i) {
   pre.pick = i;
+  pre.aboutOpen = false;
+  foldRun += 1;
   pre.sees = SEES_OF[pre.personas?.[i]?.sees] ?? 'normal';
   pre.width = SCREEN_OF[pre.personas?.[i]?.device] ?? ownWidth;
 }
@@ -482,7 +926,7 @@ const localSite = (site) => { try { const host = new URL(site).hostname; return 
 
 /** The personas for the tab's address, or of the app chosen for it; the one picked stays picked where it is still listed. */
 async function loadPersonas() {
-  // Asked again after a list that didn't load: the dots while it comes, not the failure.
+  // Asked again after a list that didn't load: the mark while it comes, not the failure.
   if (pre.personas === null) { pre.personas = undefined; if (screen() === 'home') render(); }
   const site = siteOf(hereUrl);
   const chosen = site && !localSite(site) ? (await Promise.resolve(chrome.storage.local.get('appForSite')).catch(() => null))?.appForSite?.[site] : null;
@@ -557,6 +1001,11 @@ function waitForFaces(round = 0, run = (faceRun += 1)) {
       const size = Number(/width:(\d+)px/.exec(node.getAttribute('style'))?.[1]);
       node.setAttribute('style', face({ face: faces.get(slug) }, size, node.getAttribute('data-mood')).getAttribute('style'));
       node.replaceChildren();
+    }
+    for (const line of app.querySelectorAll('.who-about[data-slug]')) {
+      const card = cards.get(line.getAttribute('data-slug'));
+      const person = card && (pre.personas ?? []).find((each) => each.slug === line.getAttribute('data-slug'));
+      if (person && line.getAttribute('data-full') !== aboutWords(person)) { line.setAttribute('data-full', aboutWords(person)); trimAbout(); }
     }
     for (const hero of app.querySelectorAll('.hero[data-slug]')) {
       const card = cards.get(hero.getAttribute('data-slug'));
@@ -709,9 +1158,8 @@ function maker() {
   clearTimeout(introWait);
   introWait = wait > 0 ? setTimeout(revealBox, wait) : null;
   const parts = [
-    el('div', { class: 'top' }, made || pre.making ? null : el('button', { class: 'btn btn-sec sm icon-only', type: 'button', 'data-act': 'back', title: COPY.top.back, 'aria-label': COPY.top.back, onclick: () => goHome() }, icon('back')),
-      el('span', { class: 'grow' }),
-      made || pre.making || !pre.apps?.length ? null : button('from-app', COPY.make.fromApp, 'sec sm', () => { Object.assign(pre, { modal: true, appsOpen: false, modalSite: siteOf(hereUrl) }); render(); app.querySelector('[data-act="apps"]')?.focus(); })),
+    made || pre.making ? el('div', { class: 'top' }) : top(hereUrl, { back: () => goHome(), none: null,
+      more: !pre.apps?.length ? null : button('from-app', COPY.make.fromApp, 'sec sm', () => { Object.assign(pre, { modal: true, appsOpen: false, modalSite: siteOf(hereUrl) }); render(); app.querySelector('[data-act="apps"]')?.focus(); }) }),
     el('div', { class: 'middle' }, hero),
     made ? el('div', { class: 'box' }, button('confirm', COPY.make.confirm, 'gold full tall', confirmMade)) : el('div', { class: plays ? 'box waits' : 'box', inert: wait > 0, style: plays ? `animation-delay:${wait}ms` : undefined },
             // At the limit, picking an app's personas is all that's left here: the limit stands where the form was.
@@ -792,7 +1240,7 @@ function devices() {
 }
 function needs() {
   const chosen = pre.disability;
-  return el('div', { class: 'chips', role: 'group', 'aria-labelledby': 'needs-h' }, Object.entries(COPY.make.disabilities).map(([key, [name, line]]) => el('button', {
+  return el('div', { class: 'chips', role: 'group', 'aria-labelledby': 'needs-h' }, ['none', ...OPTIONS.disabilities].map((key) => [key, ...COPY.make.disabilities[key]]).map(([key, name, line]) => el('button', {
     type: 'button', 'data-act': `need-${key}`, 'aria-pressed': key === chosen ? 'true' : 'false', title: line || undefined, 'aria-describedby': line ? `need-${key}-line` : undefined, disabled: pre.making,
     onclick: () => { pre.disability = key === chosen ? 'none' : key; render(); },
     // What it means, read out after the name, and shown under the chips while it has keyboard focus: hidden from the
@@ -847,25 +1295,39 @@ function unloaded(why = pre.failed, retry = () => { pre.personas = undefined; re
   return again;
 }
 
-/** The account or its personas still coming: the top bar and the dots, as the home draws them. */
-const loading = () => [top(hereUrl, { tools: true }), el('div', { class: 'mid' }, dots())];
+/** The account or its personas still coming: nothing of its own, under the mark (`wait`). */
+const loading = () => [];
 
 function home() {
   const person = picked();
   if (pre.personas === undefined) return loading();
   // Every account has personas, the six defaults at least: a list that came back empty is one that didn't load.
-  if (!person) return [top(hereUrl, { tools: true }), el('div', { class: 'mid' }, el('p', { class: 'act', text: COPY.home.failed }), unloaded())];
+  if (!person) return [top(hereUrl, { tools: true, back: leaveJourneys, act: 'out-back' }), el('div', { class: 'mid' }, el('p', { class: 'act', text: COPY.home.failed }), unloaded())];
   const box = el('textarea', { class: 'text scrolls', 'data-act': 'task', rows: 3, maxlength: 2000, placeholder: voice ? COPY.voice.listening : COPY.home.ask(person.name), 'aria-label': COPY.home.ask(person.name), oninput: (event) => { pre.task = event.target.value; voice?.retype(pre.task); askEarly(); } });
   box.value = pre.task;
   const send = () => { hush(); pre.task = (box.value ?? pre.task).trim(); if (pre.task) void plan(); else box.focus(); };
   box.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); } });
+  const [before, marked, after] = COPY.home.goal(person.name);
   return [
-    top(hereUrl, { tools: true }),
-    el('div', { class: 'middle' },
-      el('div', { class: 'hero', 'data-slug': person.mine ? person.slug : undefined }, face(person, 112), el('span', { class: 'name', text: person.name }), el('p', { class: 'about', text: person.about || person.role })),
-      cast()),
+    top(hereUrl, { tools: true, back: leaveJourneys, act: 'out-back' }),
+    // What to do first: the question, and an example of a task as if typed. Then who does it: the picked persona's
+    // two lines (See more opens the rest) and the faces. The task box stays at the foot.
+    // The gaps share the panel's spare height (panel.css): a short panel closes them first, a tall one opens them.
+    el('div', { class: 'home-body' },
+      el('div', { class: 'gap gap-top' }),
+      el('div', { class: 'goal' },
+        el('h2', { class: 'goal-q' }, before, el('em', { text: marked }), after),
+        el('div', { class: 'example' }, el('span', { class: 'label', text: COPY.home.example }), el('p', { class: 'bubble', text: COPY.home.exampleTask }))),
+      el('div', { class: 'gap gap-mid' }),
+      el('div', { class: 'who' },
+        el('p', { class: 'label ruled', text: COPY.home.pick }),
+        whoAbout(person),
+        el('div', { class: 'cast-wrap', hidden: pre.aboutOpen === true }, cast())),
+      el('div', { class: 'gap gap-end' })),
     el('div', { class: 'box' },
       pre.note ? el('p', { class: 'err', role: 'alert', text: pre.note }) : null,
+      // A copy Chrome won't update (loaded from the app's download): one quiet line when a newer one is out.
+      updateLine(),
       // Screen on the left and Sees on the right, as tabs on the box's top edge.
       el('div', { class: 'tabs' }, widths(), sights()),
       el('div', { class: 'field' }, box,
@@ -876,6 +1338,101 @@ function home() {
     ),
   ];
 }
+
+/**
+ * The picked persona in a line, their name in bold. A profile reads on from the name ("Milo uses…": the server writes
+ * it without the name, "Uses…", or with it); a role follows a comma ("Maya, a 19-year-old…"). On the panel it is cut to
+ * two lines, See more at the end of the second (`trimAbout`); opened, all of it with See less, and the faces fold away.
+ */
+const lowFirst = (text) => (/^[A-Z](?![A-Z])/.test(text) ? text[0].toLowerCase() + text.slice(1) : text);
+function aboutWords(person) {
+  const text = (person.about || person.role || '').trim();
+  if (!text) return '';
+  if (person.name && text.startsWith(person.name) && /^[\s,:]/.test(text.slice(person.name.length))) return text.slice(person.name.length);
+  return person.about ? ` ${lowFirst(text)}` : `, ${lowFirst(text)}`;
+}
+function whoAbout(person) {
+  const more = el('button', { type: 'button', class: 'more', 'data-act': 'about-more', 'aria-controls': 'who-about', 'aria-expanded': pre.aboutOpen ? 'true' : 'false', text: pre.aboutOpen ? COPY.home.less : COPY.home.more, onclick: () => { void foldAbout(); } });
+  return el('p', { class: 'who-about', id: 'who-about', 'data-slug': person.slug, 'data-full': aboutWords(person) },
+    el('b', { text: person.name }), el('span', { class: 'said', text: aboutWords(person) }), ' ', more);
+}
+/**
+ * The two-line cut, made once the home is on the page (it needs the panel's width): the most words that leave
+ * "… See more" on the second line, found by halving. All of it, and no button, when it fits in two; all of it with
+ * See less when opened. Nothing to measure (no layout): all of it, the button as it is.
+ */
+function trimAbout() {
+  const line = app.querySelector('.who-about');
+  const said = line?.querySelector('.said');
+  const more = line?.querySelector('.more');
+  if (!said || !more) return;
+  const full = line.getAttribute('data-full') ?? '';
+  const height = () => line.getBoundingClientRect?.().height;
+  const lineHeight = parseFloat(globalThis.getComputedStyle?.(line)?.lineHeight);
+  more.hidden = false;
+  said.textContent = full;
+  if (!(lineHeight > 0) || typeof height() !== 'number') return;
+  const lines = () => Math.round(height() / lineHeight);
+  more.hidden = true;
+  if (lines() <= 2) { if (pre.aboutOpen) { pre.aboutOpen = false; const faces = app.querySelector('.cast-wrap'); if (faces) faces.hidden = false; } return; }
+  more.hidden = false;
+  if (pre.aboutOpen) return;
+  const words = full.split(' ');
+  const cut = (n) => { said.textContent = `${words.slice(0, n).join(' ')}…`; };
+  let low = 1;
+  let high = words.length - 1;
+  while (low < high) { const mid = Math.ceil((low + high) / 2); cut(mid); if (lines() <= 2) low = mid; else high = mid - 1; }
+  cut(low);
+}
+/**
+ * See more: the faces fade out, then fold away while the profile opens to its full height. See less: the profile
+ * closes to two lines while the faces' room opens, then the faces fade back in. Instant where motion is reduced or
+ * nothing animates; either way it ends on a redraw, so a redraw in the middle can't leave it half done.
+ */
+let folding = false;
+/** Bumped by another pick (`choose`): a fold still under way then leaves the new persona's line alone. */
+let foldRun = 0;
+async function foldAbout() {
+  if (folding) return;
+  const line = app.querySelector('.who-about');
+  const faces = app.querySelector('.cast-wrap');
+  const opening = !pre.aboutOpen;
+  if (still() || typeof line?.animate !== 'function' || typeof faces?.animate !== 'function') { pre.aboutOpen = opening; render(); app.querySelector('[data-act="about-more"]')?.focus(); return; }
+  folding = true;
+  const run = (foldRun += 1);
+  const stale = () => run !== foldRun || !line.isConnected;
+  // Held at the end (`fill`) until the redraw below, so nothing springs back for a frame.
+  const fold = { duration: 360, easing: 'cubic-bezier(.2, 0, 0, 1)', fill: 'forwards' };
+  const grow = (from, to) => line.animate([{ height: `${from}px`, overflow: 'hidden' }, { height: `${to}px`, overflow: 'hidden' }], fold).finished;
+  try {
+    if (opening) {
+      // The two lines stay while the faces fade; only then does the rest of the profile open.
+      await faces.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: 'ease-out', fill: 'forwards' }).finished;
+      if (stale()) return;
+      const from = line.offsetHeight;
+      pre.aboutOpen = true;
+      trimAbout();
+      line.querySelector('.more').textContent = COPY.home.less;
+      const tall = faces.offsetHeight;
+      await Promise.all([grow(from, line.offsetHeight), faces.animate([{ height: `${tall}px`, opacity: 0 }, { height: '0px', opacity: 0 }], fold).finished]);
+    } else {
+      const from = line.offsetHeight;
+      pre.aboutOpen = false;
+      trimAbout();
+      const to = line.offsetHeight;
+      line.querySelector('.more').textContent = COPY.home.more;
+      faces.hidden = false;
+      const tall = faces.offsetHeight;
+      await Promise.all([grow(from, to), faces.animate([{ height: '0px', opacity: 0 }, { height: `${tall}px`, opacity: 0 }], fold).finished]);
+      await faces.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' }).finished;
+    }
+  } catch { /* A redraw took the nodes away: the redraw below settles it. */ } finally {
+    folding = false;
+    if (!stale() && screen() === 'home') { render(); app.querySelector('[data-act="about-more"]')?.focus(); }
+  }
+}
+// The cut follows the panel's width.
+globalThis.addEventListener?.('resize', () => { if (screen() === 'home') trimAbout(); });
 
 /** Reduced motion: the bars hold a still, gentle arch, and listening still shows. */
 const still = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
@@ -1052,8 +1609,11 @@ function askEarly() {
 }
 
 /** Send: the person's task becomes the persona's short plan, the one already asked for when it is still the one wanted. */
+/** Counts the plans asked for: Back while one comes, then Start again, and only the newest answer is drawn. */
+let planTurn = 0;
 async function plan() {
   const person = picked();
+  const turn = ++planTurn;
   pre.screen = 'planning';
   pre.note = '';
   render();
@@ -1062,8 +1622,10 @@ async function plan() {
   early = null;
   earlyAsked = 0;
   const first = ready ? await ready : null;
+  // Gone back meanwhile: asking again would spend another of the person's plans.
+  if (pre.screen !== 'planning' || turn !== planTurn) return;
   const answer = first?.ok ? first : await askPlan(person, pre.task, false);
-  if (pre.screen !== 'planning') return;
+  if (pre.screen !== 'planning' || turn !== planTurn) return;
   // `runAt`: the width this walk will run at, which is Desktop where the server's word on widths was never heard.
   if (answer?.ok) { pre.plan = answer.plan; pre.runAt = WIDTHS.includes(answer.width) ? answer.width : pre.width; pre.screen = 'plan'; } else { pre.note = WHY[answer?.why] ?? COPY.why.failed; pre.screen = 'home'; }
   render();
@@ -1086,7 +1648,7 @@ async function go(start) {
 
 function planning() {
   const person = picked();
-  return [top(), el('div', { class: 'mid' }, face(person, 112, 'curious', 'is-thinking'), el('p', { class: 'act', text: COPY.plan.reading(person.name) }), el('q', { class: 'task', text: pre.task }), el('span', { class: 'dots' }, el('i'), el('i'), el('i')))];
+  return [top(hereUrl, { back: () => goHome() }), el('div', { class: 'mid' }, face(person, 112, 'curious', 'is-thinking'), el('p', { class: 'act', text: COPY.plan.reading(person.name) }), el('q', { class: 'task', text: pre.task }), el('span', { class: 'dots' }, el('i'), el('i'), el('i')))];
 }
 
 function planned() {
@@ -1094,11 +1656,11 @@ function planned() {
   const start = el('button', { class: 'btn btn-gold', type: 'button', 'data-act': 'start', text: COPY.plan.start, onclick: () => { void go(start); } });
   return [
     top(),
-    el('div', { class: 'plan-head' }, face(person, 56, 'confident'), el('h2', { class: 'hd', text: COPY.plan.title(person.name) })),
+    el('div', { class: 'plan-head' }, face(person, 84, 'confident'), el('h2', { class: 'hd', text: COPY.plan.title(person.name) })),
     el('q', { class: 'task', text: pre.task }),
     COPY.plan.at[pre.width] ? el('p', { class: 'task at', 'data-width': pre.runAt ?? pre.width }, icon(pre.runAt ?? pre.width), pre.runAt === 'desktop' ? COPY.plan.atDesktop : COPY.plan.at[pre.width]) : null,
     pre.sees !== 'normal' ? el('p', { class: 'task at', 'data-sees': pre.sees }, icon(SIGHTS[pre.sees]), COPY.home.sees[pre.sees]) : null,
-    el('ul', { class: 'plan' }, pre.plan.steps.map((line) => el('li', { class: line.risky ? 'risky' : '', 'data-risky': line.risky ? 'yes' : undefined }, el('i', { text: line.risky ? '!' : '' }), el('span', { text: line.text })))),
+    el('ul', { class: 'plan' }, pre.plan.steps.map((line) => el('li', { class: line.risky ? 'risky' : '', 'data-risky': line.risky ? 'yes' : undefined, 'data-kind': line.risky ? line.kind : undefined }, el('i', { text: line.risky ? '!' : '' }), el('span', {}, line.text, line.risky ? el('small', { class: 'undone', text: COPY.plan.undone(line.kind) }) : null)))),
     el('span', { class: 'grow' }),
     pre.note ? el('p', { class: 'err', role: 'alert', text: pre.note }) : null,
     pre.plan.risky ? el('p', { class: 'confirm', 'data-confirm': true }, el('i', { text: '!' }), COPY.plan.risky) : null,
@@ -1117,14 +1679,21 @@ function question() {
     return el('div', { class: 'ask', role: 'alertdialog', 'aria-label': COPY.ask.site(name(), view.ask.what), 'data-kind': 'site' },
       el('p', { class: 'ask-what', text: COPY.ask.site(name(), view.ask.what) }),
       el('div', { class: 'pair' }, button('once', COPY.ask.once), button('always', COPY.ask.always, 'gold')),
-      button('no', COPY.ask.notNow, 'ghost'));
+      button('no', COPY.ask.notNow, 'ghost'), timeLeft(view.ask.until));
   }
   const line = view.ask.kind === 'go' ? COPY.ask.go(name(), view.ask.what) : view.ask.what;
   return el('div', { class: 'ask', role: 'alertdialog', 'aria-label': COPY.ask.title, 'data-kind': view.ask.kind },
     el('p', { class: 'ask-what', text: line }),
+    view.ask.kind === 'go' ? null : el('p', { class: 'undone', text: COPY.plan.undone(view.ask.kind) }),
     el('div', { class: 'pair' }, button('no', COPY.ask.no), button('yes', COPY.ask.yes, 'gold')),
+    timeLeft(view.ask.until),
   );
 }
+/** The time left until `until`, from the deadline the server or the walk set; nothing without one, or once it's past. */
+const timeLeft = (until) => (Number.isFinite(until) && until > Date.now() ? el('p', { class: 'ask-left', 'data-act': 'ask-left', text: COPY.ask.left(until - Date.now()) }) : null);
+/** While a question or a sign-in with a deadline stands, the panel draws again every so often so its time left counts down. */
+let askTick = null;
+const tickAsk = () => { if (askTick === null && (Number.isFinite(view.ask?.until) || Number.isFinite(view.heldUntil))) askTick = setTimeout(() => { askTick = null; render(); }, 15_000); };
 
 /** A walk that paused itself (a sign-in) or was held goes on only by the person's word. */
 function held() {
@@ -1134,24 +1703,31 @@ function held() {
     const go = view.held === 'sign-in' ? COPY.controls.signedIn : COPY.controls.resume;
     return el('div', { class: 'held' }, el('p', { class: 'status', role: 'status', text: view.held === 'sign-in' ? (view.pictured ? COPY.signInPictured : COPY.signIn) : COPY.paused.line(name()) }),
       view.withheld ? el('p', { class: 'status', role: 'status', 'data-hint': 'stop-and-restart', text: COPY.signInHeld }) : null,
-      why(go), button('resume', go, 'gold'));
+      why(go), button('resume', go, 'gold'), view.held === 'sign-in' ? timeLeft(view.heldUntil) : null);
   }
   if (view.state === 'takeover') return el('div', { class: 'held' }, el('p', { class: 'status', role: 'status', text: COPY.takeover.line(name()) }), why(COPY.controls.handback), button('handback', COPY.controls.handback, 'gold'));
   return null;
 }
 
+/** The last two tries did nothing, one of them more than a scroll (a page that fits the window scrolls nowhere, and is no issue). */
+const looksStuck = () => view.steps.length > 1 && view.steps.slice(-2).every((step) => step.missed) && view.steps.slice(-2).some((step) => step.issue);
+
 function walkingScreen() {
+  const stuck = looksStuck();
   const steps = [...view.steps].reverse();
+  const compactPrompt = sitePrompt && view.ask?.kind === 'site';
+  const avatarSize = compactPrompt ? 76 : 112;
   return [
-    top(view.site ?? hereUrl),
-    el('div', { class: 'walk-head' }, view.agent ? agentFace(walking(), 112) : face(walking(), 112, moodOf(view.steps.at(-1))), el('h2', { class: 'hd', role: 'status', text: !view.agent ? COPY.walking.line(name()) : view.state === 'waiting' ? COPY.yourAgent.wants(name()) : COPY.yourAgent.line(name()) })),
+    compactPrompt ? null : top(view.site ?? hereUrl),
+    el('div', { class: stuck ? 'walk-head is-stuck' : 'walk-head' }, view.agent ? agentFace(walking(), avatarSize) : face(walking(), avatarSize, stuck ? 'frustrated' : moodOf(view.steps.at(-1))), el('h2', { class: 'hd', role: 'status', text: !view.agent ? (stuck ? COPY.walking.stuck : COPY.walking.line)(name()) : view.state === 'waiting' ? COPY.yourAgent.wants(name()) : COPY.yourAgent.line(name()) })),
     question(),
-    held(),
-    steps.length > 0 ? el('ol', { class: 'sofar scrolls' }, steps.map((step, i) => el('li', { class: i === 0 ? 'now' : '', 'data-n': step.n, 'data-issue': step.issue ? 'yes' : undefined },
+    compactPrompt ? null : held(),
+    compactPrompt ? null : steps.length > 0 ? el('ol', { class: 'sofar scrolls' }, steps.map((step, i) => el('li', { class: i === 0 ? 'now' : '', 'data-n': step.n, 'data-issue': step.issue ? 'yes' : undefined, 'data-missed': step.missed ? 'yes' : undefined },
       el('span', { class: 'n', text: String(step.n) }),
-      el('span', { class: 't' }, i === 0 ? el('b', { text: step.did }) : step.did, i === 0 && step.said ? el('q', { text: step.said }) : null)))) : view.agent && view.state === 'waiting' ? null : el('p', { class: 'task', text: view.agent ? COPY.yourAgent.first(name()) : COPY.walking.first(name()) }),
-    el('span', { class: 'grow' }),
-    el('div', { class: 'bar' }, el('button', { type: 'button', 'data-act': 'stop', onclick: () => act('stop') }, COPY.controls.stop)),
+      el('span', { class: 't' }, i === 0 ? el('b', { text: step.did }) : step.did, i === 0 && step.said ? el('q', { text: step.said }) : null),
+      step.missed ? el('span', { class: 'missed', text: COPY.walking.missed }) : null))) : view.agent && view.state === 'waiting' ? null : el('p', { class: 'task', text: view.agent ? COPY.yourAgent.first(name()) : COPY.walking.first(name()) }),
+    compactPrompt ? null : el('span', { class: 'grow' }),
+    compactPrompt ? null : el('div', { class: 'bar' }, el('button', { type: 'button', 'data-act': 'stop', onclick: () => act('stop') }, COPY.controls.stop)),
   ];
 }
 
@@ -1170,7 +1746,10 @@ function keepSteps(list, drawn) {
     const kept = had.get(row.getAttribute('data-n'));
     if (!kept) return row;
     kept.className = row.className;
-    if (row.getAttribute('data-issue')) kept.setAttribute('data-issue', 'yes');
+    for (const mark of ['data-issue', 'data-missed']) {
+      if (row.getAttribute(mark)) kept.setAttribute(mark, 'yes');
+      else kept.removeAttribute(mark);
+    }
     kept.replaceChildren(...row.children);
     return kept;
   }));
@@ -1203,36 +1782,90 @@ function ease(list, was) {
 
 /* ------------------------------ the end ------------------------------ */
 
-/** What the walk found: the server's count once it finished, else the issues its steps showed. */
-const found = () => (view.outcome ? view.outcome.issues.length : view.steps.filter((step) => step.issue).length);
+/**
+ * What the walk found: once its review settled, the count every door says (`pre.settled`); else the server's issues once
+ * it finished (never why it stopped); else the issues its steps showed.
+ */
+const found = () => (view.outcome ? pre.settled?.issues ?? view.outcome.issues.length : view.steps.filter((step) => step.issue).length);
+
+/**
+ * The server says nothing to the panel after `finish`, and the review that may change the count lands after it. So the
+ * journey's one History row (by its id) is read again, less often as it goes, until it no longer says it is on the way,
+ * for about as long as a review may take; then the end says that count and ending. Never on a stand-in.
+ */
+const SETTLE_AFTER_S = [3, 10, 20, 30, 60, 60, 60, 60, 60, 60];
+let settling = null;
+/** The server said how it went, a journey it ended early (held too long) included. */
+const hasOutcome = () => (view.state === 'done' || view.state === 'failed') && Boolean(view.outcome);
+async function settleEnd() {
+  if (stubbed || !hasOutcome()) return;
+  const id = (await chrome.storage.session.get('handoff').catch(() => ({}))).handoff?.outing;
+  if (typeof id !== 'string' || settling === id) return;
+  settling = id;
+  const still = () => settling === id && hasOutcome() && !ended;
+  for (const wait of SETTLE_AFTER_S) {
+    await new Promise((done) => { setTimeout(done, wait * 1000); });
+    if (!still()) return;
+    const answer = await chrome.runtime.sendMessage({ account: 'journeys', id }).catch(() => null);
+    const row = answer?.ok ? answer.journeys.find((one) => one.id === id) : null;
+    if (!still()) return;
+    if (row && row.outcome !== 'running') { pre.settled = { issues: row.issues, ending: row.ending }; if (screen() === 'end') render(); return; }
+  }
+}
 const resultsUrl = () => view.outcome?.replayUrl ?? walkUrl;
 
 /**
- * The end screen's face, as the web's outcomes have it (REN-2331, src/app-rpc/walk-outcome.ts): got through is
- * delighted, with friction or got partway is confused. No verdict (no boolean `finished`) is no mood.
+ * The end screen's face: got through is delighted; got through with friction is calm (confident), never the frown
+ * that reads as a crash; got partway or out of time is confused. No verdict (no boolean `finished`) is no mood.
  */
+const ENDING_MOOD = { through: 'delighted', friction: 'confident', stuck: 'frustrated' };
 function mood(state) {
   if (state === 'failed') return 'confused';
   const ending = state === 'done' ? verdict() : null;
-  return ending === 'through' ? 'delighted' : ending ? 'confused' : 'neutral';
+  return ending ? (ENDING_MOOD[ending] ?? 'confused') : 'neutral';
 }
 
-/** A finished walk's outcome, as the web names it: through, friction or partway; null with no verdict. */
+/** The end screen's line for each ending the server sends (view.js `ENDINGS`): a No says itself on the line below. */
+const ENDED = { through: 'through', friction: 'friction', partway: 'partway', stuck: 'stuck', 'said-no': 'partway', 'out-of-time': 'outOfTime' };
+
+/**
+ * A finished walk's outcome: the server's ending when it sends one, else as the web names it: through, friction or
+ * partway (out of time, where its time limit ended it); null with no verdict.
+ */
 function verdict() {
+  // Once its review settled, that ending; one without (an older server) is worked out from the settled count.
+  const ending = pre.settled ? pre.settled.ending : view.outcome?.ending;
+  if (ENDED[ending]) return ENDED[ending];
   const finished = view.outcome?.finished;
   if (typeof finished !== 'boolean') return null;
-  return !finished ? 'partway' : view.outcome.issues.length ? 'friction' : 'through';
+  return !finished ? (view.outcome.outOfTime ? 'outOfTime' : 'partway') : found() ? 'friction' : 'through';
 }
+
+/** Why it broke, or why nothing worked, and what to do, in the error's colours; the Claude artifact it was in stands out. */
+const stuckBox = (why, lines) => el('div', { class: 'stuck', role: 'alert' }, icon('warn'), el('div', {}, el('b', { text: why }), ...lines.filter(Boolean).map((text) => (!text.includes('Claude artifact') ? el('p', { text })
+  : el('p', {}, text.split(/(Claude artifact)/).map((part) => el(part === 'Claude artifact' ? 'mark' : 'span', { text: part })))))));
 
 function end() {
   const state = view.state;
   const n = found();
-  const link = resultsUrl();
+  // An account with no app page to open (the store reviewer, signed in to the extension alone): what it found is listed
+  // here instead of a link to a page that would ask it to sign in.
+  const noApp = account?.noApp === true;
+  const link = noApp ? null : resultsUrl();
+  // Why it stopped leads the list, as it was said; it is never counted among the issues.
+  const ranInto = view.outcome ? [view.outcome.stop, ...view.outcome.issues].filter(Boolean) : [];
+  const listed = noApp && ranInto.length
+    ? el('ol', { class: 'end-issues', 'aria-label': COPY.end.issues(name()) }, ranInto.map((issue) => el('li', {}, el('b', { text: issue.what }), issue.said ? el('span', { text: ` ${issue.said}` }) : null)))
+    : null;
   const reason = state === 'failed' ? view.failure?.reason ?? 'connection' : null;
-  const why = reason ? (typeof COPY.failed[reason] === 'function' ? COPY.failed[reason](view.site, name()) : COPY.failed[reason]) : null;
+  const [why, ...more] = reason ? (typeof COPY.failed[reason] === 'function' ? COPY.failed[reason](view.site, name()) : COPY.failed[reason])?.split('\n') ?? [] : [];
   // The first deed the person said No to (a walk with no plan): the walk's page says it in these words. `held` is not a No.
   const saidNo = view.outcome && !view.outcome.finished ? view.steps.find((step) => step.refused === 'no')?.n : undefined;
   const head = state === 'done' ? COPY.end[verdict() ?? 'done'](name()) : state === 'stopped' ? COPY.end.stopped(name()) : COPY.end.failed;
+  const stuck = state === 'done' && verdict() === 'stuck';
+  // With no way on, the persona's own words for leaving.
+  const held = stuck ? view.outcome.stuck : null;
+  const box = more.length ? stuckBox(why, more) : held?.why ? stuckBox(held.why, [held.fix || (view.outcome.stop?.what ?? '').replace(/^Left: /, '')]) : null;
   const label = n > 0 ? COPY.end.found(name(), n) : COPY.end.see(name());
   // No results page to open (a walk from the terminal that ended early): the way home instead.
   const results = link ? el('button', { class: 'btn btn-gold btn-big', type: 'button', 'data-act': 'results', 'data-issues': String(n),
@@ -1242,12 +1875,20 @@ function end() {
   return [
     // The way back to the home, in the top row as on every other screen; the results stay one press away below.
     top(view.site ?? hereUrl, { back: () => { ended = true; render(); } }),
-    el('div', { class: `end${state === 'done' ? '' : ' is-still'}` },
+    el('div', { class: `end${more.length || stuck ? ' is-stuck' : state === 'done' ? '' : ' is-still'}` },
       face(walking(), 132, mood(state)),
       el('h2', { class: 'hd', role: 'status', text: head }),
-      why ? el('p', { class: 'err', role: 'alert', text: why }) : saidNo ? el('p', { class: 'line task', text: COPY.end.saidNo(name(), saidNo) }) : view.workflow?.goal ? el('q', { class: 'task', text: view.workflow.goal }) : null),
+      box ?? (why ? el('p', { class: 'err', role: 'alert', text: why }) : saidNo ? el('p', { class: 'line task', text: COPY.end.saidNo(name(), saidNo) }) : view.workflow?.goal ? el('q', { class: 'task', text: view.workflow.goal }) : null),
+      // What it left typed: the tab is the person's now, and the page may save that text on its own (8 Dec ruling).
+      view.left?.length ? el('p', { class: 'line task', 'data-left': '', text: COPY.end.leftTyped(name(), view.left, view.leftMore === true) }) : null,
+      Object.hasOwn(COPY.end.kept, view.kept ?? '') ? el('p', { class: 'line task', 'data-kept': '', text: COPY.end.kept[view.kept](name()) }) : null,
+      listed),
     el('span', { class: 'grow' }),
-    results,
+    // Chrome dropped it: the same task again, or the support form over the journey's page; with no page, the way home.
+    reason === 'walk-paused' ? el('div', { class: 'pair' },
+      button('again', COPY.end.again, 'sec', () => { pre.task = view.workflow?.goal ?? ''; pre.screen = 'home'; ended = true; render(); }),
+      link ? button('write', COPY.end.write, 'sec', () => { void chrome.tabs.create({ url: `${link}#support`, active: true }).catch(() => undefined); }) : results) : null,
+    reason === 'walk-paused' && !link ? null : results,
   ];
 }
 
@@ -1259,18 +1900,38 @@ function end() {
  */
 const historyItems = () => pre.history;
 let historyLoad = null;
-function loadHistory() {
+/** `quiet`: asked again under a list already shown, which stays as it is unless the new one comes. */
+function loadHistory(quiet = false) {
   if (stubbed) return null;
   // Asked once at a time: a second press while it comes waits on the same answer.
   historyLoad ??= (async () => {
-    pre.history = undefined;
+    if (!quiet) pre.history = undefined;
     const answer = await chrome.runtime.sendMessage({ account: 'journeys' }).catch(() => null);
+    if (quiet && !answer?.ok) return;
     pre.history = answer?.ok ? answer.journeys : null;
     pre.historyWhy = answer?.ok ? null : answer?.why ?? null;
-    if (pre.screen === 'history') render();
+    if (screen() === 'history') render();
   })().finally(() => { historyLoad = null; });
   return historyLoad;
 }
+
+/**
+ * A journey in this browser just ended (started here, from the terminal or by an agent) while History was open: its
+ * row is asked for again, and again a few times while one still says it is on the way (the server may not have its
+ * result yet).
+ */
+const HISTORY_AGAIN_MS = 3000;
+async function historyAfterWalk(tries = 4) {
+  if (pre.screen !== 'history') return;
+  // One already on its way was asked before the end, so can't have it: waited out, then asked again.
+  if (historyLoad) await historyLoad;
+  if (pre.screen !== 'history') return;
+  await loadHistory(true);
+  if (tries > 1 && pre.screen === 'history' && pre.history?.some((one) => one.outcome === 'running')) setTimeout(() => { void historyAfterWalk(tries - 1); }, HISTORY_AGAIN_MS);
+}
+
+/** A list in named groups (Your journeys, Your personas): each group's rows in one card, under its name. */
+const groups = (...each) => el('div', { class: 'groups scrolls' }, each.filter(([, rows]) => rows.length).map(([name, rows]) => [group(name), el('ul', { class: 'hist', 'aria-label': name }, rows)]).flat());
 
 /** History: every journey as a row (who, the task, how it ended, and when); a row opens its page in a new tab. */
 function history() {
@@ -1279,17 +1940,27 @@ function history() {
   if (items === undefined) return [...head, el('div', { class: 'mid' }, dots())];
   // Not read is not none: said as the home says personas that didn't load, and asked again.
   if (items === null) return [...head, el('div', { class: 'mid' }, el('p', { class: 'act', text: COPY.history.failed }), unloaded(pre.historyWhy, () => { void loadHistory(); render(); }))];
-  if (!items.length) return [...head, el('div', { class: 'mid' }, el('p', { class: 'task', text: COPY.history.none }))];
-  return [...head, el('ul', { class: 'hist scrolls', 'aria-label': COPY.history.title }, items.map((one, i) => el('li', {},
-    el('button', { type: 'button', class: 'hist-row', 'data-act': `journey-${i}`, 'data-outcome': one.outcome,
-      onclick: () => { void chrome.tabs.create({ url: one.url, active: true }).catch(() => undefined); } },
+  if (!items.length) {
+    const none = el('div', { class: 'mid none' }, el('h3', { text: COPY.history.none }), el('p', { text: COPY.history.noneHow }), button('start-one', COPY.out.start, 'gold', () => goHome()));
+    none.insertAdjacentHTML?.('afterbegin', NO_JOURNEYS);
+    return [...head, none];
+  }
+  // With no app page to open (the store reviewer), a row says how the journey went and opens nothing.
+  const noApp = account?.noApp === true;
+  const row = (one, i) => el('li', {},
+    el(noApp ? 'div' : 'button', { ...(noApp ? {} : { type: 'button', onclick: () => { void chrome.tabs.create({ url: one.url, active: true }).catch(() => undefined); } }), class: 'hist-row', 'data-act': `journey-${i}`, 'data-outcome': one.outcome, 'data-ending': one.ending ?? undefined },
     face(one.persona, 40),
     el('span', { class: 'hist-t' },
       el('span', { class: 'hist-task', text: one.task }),
       el('span', { class: 'hist-foot' },
-        el('span', { class: 'hist-end', text: COPY.history.ended[one.outcome](one.persona.name, one.issues) }),
+        el('span', { class: 'hist-end', text: (one.ending ? COPY.history.ending[one.ending] : COPY.history.ended[one.outcome])(one.persona.name, one.issues) }),
+        one.repo ? el('span', { class: 'hist-repo', text: one.repo }) : null,
+        one.reviewIncomplete ? el('span', { class: 'hist-note', 'data-review': 'incomplete', text: COPY.history.reviewIncomplete }) : null,
         el('span', { class: 'hist-when', text: COPY.history.when(one.at) }))),
-    icon('out')))))];
+    noApp ? null : icon('out')));
+  const rows = items.map(row);
+  const recent = (_, i) => Date.now() - items[i].at < 86_400_000;
+  return [...head, groups([COPY.history.recent, rows.filter(recent)], [COPY.history.earlier, rows.filter((each, i) => !recent(each, i))])];
 }
 
 /* ------------------------------ your personas ------------------------------ */
@@ -1301,6 +1972,7 @@ function history() {
  */
 const ownAndDefaults = (list) => [...list.filter((each) => each.mine && each.slug), ...list.filter((each) => each.default)];
 function openYours() {
+  if (screen() === 'end') ended = true;
   Object.assign(pre, { menu: false, screen: 'personas', sure: null, removing: false, yoursNote: '' });
   void loadYours();
   render();
@@ -1359,21 +2031,20 @@ async function removeMine(person) {
   app.querySelector(next ? `[data-act="remove-${next.slug}"]` : '[data-act="back"]')?.focus();
 }
 
-/** A row: the face, name and role, then Remove (their own) or Default; asking, only the question with No and Yes. */
+/** A row: the face, name and role, then Remove on their own; asking, only the question with No and Yes. */
 function yourRow(person) {
   const sure = pre.sure === person.slug;
   const end = sure
     ? [el('button', { class: 'btn btn-sec sm', type: 'button', 'data-act': 'sure-no', disabled: pre.removing, text: COPY.ask.no, onclick: () => keep(person.slug) }),
       el('button', { class: 'btn btn-gold sm', type: 'button', 'data-act': 'sure-yes', disabled: pre.removing, text: COPY.ask.yes, onclick: () => { void removeMine(person); } })]
     : person.mine ? [el('button', { class: 'btn sm', type: 'button', 'data-act': `remove-${person.slug}`, 'aria-label': COPY.yours.removeOne(person.name), text: COPY.yours.remove, onclick: () => ask(person.slug) })]
-      : [el('span', { class: 'hist-when', text: COPY.yours.default })];
+      : null;
   return el('li', { class: 'yours-row', 'data-slug': person.slug, 'data-state': sure ? 'sure' : person.mine ? 'mine' : 'default',
     onkeydown: sure ? (event) => { if (event.key === 'Escape') { event.stopPropagation?.(); keep(person.slug); } } : undefined },
   sure ? null : face(person, 40),
   sure ? el('span', { class: 'hist-t' }, el('span', { class: 'hist-task', role: 'alert', text: COPY.ask.title }))
     : el('span', { class: 'hist-t' }, el('span', { class: 'hist-task', text: person.name }), person.role ? el('span', { class: 'where', title: person.role, text: person.role }) : null),
-  // One fixed column on the right: Remove and Default line up row to row, whatever the role's length.
-  sure ? end : el('span', { class: 'yours-end' }, end));
+  sure ? end : end && el('span', { class: 'yours-end' }, end));
 }
 
 function yours() {
@@ -1383,12 +2054,12 @@ function yours() {
   // Every account has the six at least: none is a list that didn't load.
   if (!list?.length) return [...head, el('div', { class: 'mid' }, el('p', { class: 'act', text: COPY.home.failed }), unloaded(pre.yoursWhy, () => { void loadYours(); render(); }))];
   return [...head, pre.yoursNote ? el('p', { class: 'err below', role: 'alert', text: pre.yoursNote }) : null,
-    el('ul', { class: 'hist scrolls', 'aria-label': COPY.yours.title }, list.map(yourRow))];
+    groups([COPY.yours.mine, list.filter((each) => each.mine).map(yourRow)], [COPY.yours.default, list.filter((each) => !each.mine).map(yourRow)])];
 }
 
 /* ------------------------------ signed out, and no account ------------------------------ */
 
-const MARK = ['M5 2.5 L13.5 2.5 L5.5 21.5 L5 21.5 Q2.5 21.5 2.5 19 L2.5 5 Q2.5 2.5 5 2.5 Z', 'M16.5 2.5 L19 2.5 Q21.5 2.5 21.5 5 L21.5 19 Q21.5 21.5 19 21.5 L8.5 21.5 Z'];
+const MARK = ['M5.621 2.5H13.357L6.164 21.5H5.621Q2.5 21.5 2.5 18.379V5.621Q2.5 2.5 5.621 2.5Z', 'M16.343 2.5H18.379Q21.5 2.5 21.5 5.621V18.379Q21.5 21.5 18.379 21.5H9.15Z'];
 function mark(cls) {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('class', cls);
@@ -1403,11 +2074,12 @@ async function signIn(control) {
   if (pre.signingIn) return;
   control.disabled = true;
   pre.signingIn = true;
-  if (screen() === 'signed-out') render();
+  if (toolsHome()) render();
   const answer = await chrome.runtime.sendMessage({ account: 'sign-in' }).catch(() => null);
   pre.signingIn = false;
   signInFailed = answer?.ok !== true;
-  if (!signInFailed) account = answer.available === true ? answer : null;
+  signInWhy = answer?.why ?? null;
+  if (!signInFailed) take(answer);
   if (account?.signedIn === true) void loadPersonas();
   // History that couldn't be read for want of a sign-in is asked again too.
   if (account?.signedIn === true && pre.history === null) void loadHistory();
@@ -1424,28 +2096,174 @@ const CONNECTED_MS = 2000;
 let connectedFor = null;
 function connect() {
   pre.connected = true;
+  if (pre.screen === 'signed-out') pre.screen = 'home';
   void Promise.resolve(chrome.storage.session.remove('connected')).catch(() => undefined);
 }
 
 const connected = () => [el('div', { class: 'mid connected', role: 'status' },
   el('span', { class: 'done-mark' }, icon('check')),
   el('h2', { class: 'hd', text: COPY.connected.line }),
-  account?.email ? el('p', { class: 'task' }, `${COPY.connected.who} `, el('b', { 'data-email': true, text: account.email })) : null,
-  account?.planLine ? el('p', { class: 'task plan', text: account.planLine }) : null)];
+  account?.email ? el('p', { class: 'task' }, `${COPY.connected.who} `, el('b', { 'data-email': true, text: account.email })) : null)];
+
+/**
+ * Signed out: the home of tools, "Before you ship" (locked 4 December 2026, build/extension-captures/styles/panel-mock.html),
+ * and the screen each tool opens (`pre.out`). The look: Slop check (the detector, scanning at once), Squint test and
+ * Notan test (the page seen through that look), Align check (the align and optical instruments). The feel: Heat map (the page's scores as colors) and Journeys, which
+ * is Pro: its dark foot is the panel's own Sign in with Pro; signed in, it opens the personas (`openJourneys`).
+ */
+const OUT_TOOLS = { slop: 'design', squint: 'focus', notan: 'focus', align: 'check', heat: 'heat' };
+/** A tool's screen that draws on the page while it is open, beside the detector's. */
+const outLens = () => (['check', 'focus', 'heat'].includes(OUT_TOOLS[pre.out]) ? OUT_TOOLS[pre.out] : null);
+
+function openTool(tool) {
+  pre.out = tool;
+  pre.menu = false;
+  render();
+  // Slop check scans the front tab at once, through the detector's own Scan this page (popup/popup.js), which knows the
+  // pages it can't scan. The lenses check or draw as they open.
+  if (tool === 'slop') document.getElementById('btn-scan')?.click();
+  if (OUT_TOOLS[tool] === 'focus') void openFocus();
+  if (tool === 'heat') void openHeat();
+}
+function leaveTool() {
+  const was = pre.out;
+  leaveLens();
+  pre.out = 'home';
+  render();
+  app.querySelector(`[data-act="out-${was}"]`)?.focus();
+}
+
+/** Signed in, Journeys is a tool like the others: Back leads to the home of tools (the `signed-out` screen), and its tile here again. */
+function leaveJourneys() {
+  pre.out = 'home';
+  pre.screen = 'signed-out';
+  render();
+  app.querySelector('[data-act="out-journeys"]')?.focus();
+}
+function openJourneys() {
+  pre.menu = false;
+  goHome();
+  // The tab went to another site meanwhile: its personas.
+  if (!stubbed && pre.personas !== undefined && siteOf(hereUrl) !== asked) void loadPersonas();
+}
+
+/** A tile: its name and line, and its picture (static markup from tiles.js, never page data). */
+function tile(tool, cls) {
+  const [name, line] = COPY.out[tool];
+  const made = el('button', { class: `out-tile t-${tool} ${cls}`, type: 'button', 'data-act': `out-${tool}`, onclick: () => openTool(tool) },
+    el('span', { class: 'out-nm' }, el('b', { text: name }), el('small', { text: line })));
+  made.insertAdjacentHTML?.('beforeend', PICTURES[tool]);
+  return made;
+}
+const group = (name) => el('div', { class: 'out-grp' }, el('h2', { text: name }), el('i'));
 
 function signedOut() {
-  const pro = el('button', { class: 'pro', type: 'button', 'data-act': 'sign-in', disabled: pre.signingIn, onclick: () => { void signIn(pro); } }, mark('mark'), el('span', { text: COPY.signedOut.pro }), pre.signingIn ? dots() : el('span', { class: 'arrow', text: '→' }));
-  // The cog where the home has it: the way to report a problem, for someone who can't sign in. Under Scan, one line on
-  // what Pro adds and its button (only where the build signs in: without the account the panel shows `terminal`).
-  return [scanTop({ withCog: true }), scanBox(), el('div', { class: 'foot pro-foot' }, el('p', { class: 'pro-line' }, el('b', { text: COPY.signedOut.lead }), el('span', { text: ` ${COPY.signedOut.more}` })),
-    signInFailed && !pre.signingIn ? el('p', { class: 'err', role: 'alert', text: COPY.signedOut.failed }) : null, pro,
-    pre.signingIn ? el('p', { class: 'task', role: 'status', text: COPY.signedOut.signingIn }) : null)];
+  if (pre.out !== 'home') return outScreen();
+  const [name, line] = COPY.out.journeys;
+  const signedIn = account?.signedIn === true;
+  const noPro = signedIn && account.pro === false;
+  const journeys = el('button', { class: 'out-tile t-journeys', type: 'button', 'data-act': noPro ? 'out-get-pro' : signedIn ? 'out-journeys' : 'sign-in', disabled: pre.signingIn, onclick: () => { if (noPro) getPro(); else if (signedIn) openJourneys(); else void signIn(journeys); } },
+    el('span', { class: 'out-head' }, el('b', { text: name }), el('span', { class: 'out-chip', text: COPY.out.pro })), el('small', { text: line }));
+  journeys.insertAdjacentHTML?.('beforeend', PICTURES.journeys);
+  journeys.append(el('span', { class: 'out-cta' }, mark('mark'), el('span', { text: noPro ? COPY.notPro.getPro : signedIn ? COPY.out.start : COPY.signedOut.pro }), pre.signingIn ? dots() : el('span', { class: 'out-ar', text: '→' })));
+  // Maya's walk shows where it is now once the tile is in the panel and its font is in (her bubble is measured in it).
+  queueMicrotask(() => document.fonts?.ready.then(() => showJourneys(journeys)));
+  playJourneys(() => app.querySelector('.t-journeys'));
+  return [scanTop(),
+    el('h1', { class: 'hd out-hd', text: COPY.out.headline }),
+    group(COPY.out.look), el('div', { class: 'out-look' }, tile('slop', 'half'), tile('squint', 'half'), tile('notan', 'half'), tile('align', 'half')),
+    group(COPY.out.feel), el('div', { class: 'out-feel' }, tile('heat', 'tall'), journeys),
+    signInFailed && !pre.signingIn ? el('p', { class: 'err out-line', role: 'alert', text: signInWhy === 'copy' ? COPY.signedOut.copy : COPY.signedOut.failed }) : null,
+    pre.signingIn ? el('p', { class: 'task out-line', role: 'status', text: COPY.signedOut.signingIn }) : null,
+    noPro ? noProFoot() : null];
 }
+
+/** A tool's screen: Back and the page it is on, the tool's name in the home's headline voice, then what it found. */
+function outScreen() {
+  // The detector's list names its first group in the panel's words, not the shared list's "AI tells" (asked for before
+  // scanBox takes the detector out of the page and into this screen).
+  const list = document.getElementById('findings-list');
+  if (list) list.dataset.labelSlop = COPY.out.slopGroup;
+  // Squint test, Notan test and Heat map open on their question, which is their heading; their name shows only if they can't open.
+  const looks = OUT_TOOLS[pre.out] === 'focus' && !unread();
+  const asks = !unread() && (looks ? focus?.state !== 'failed' : pre.out === 'heat' && heat?.state !== 'failed');
+  const box = pre.out === 'slop' || unread() ? scanBox() : pre.out === 'align' ? checkBox() : looks ? focusBox() : heatBox();
+  return [top(hereUrl, { back: leaveTool, act: 'out-back', none: null }), asks ? null : el('h1', { class: 'hd out-hd', text: COPY.out[pre.out][0] }),
+  el('div', { class: `out-body out-${looks ? 'focus' : pre.out}` }, box)];
+}
+
+/**
+ * A signed-out check while it works: a line reading down a page, with the check's own words (`COPY.out.scanning`). Slop
+ * check's is over the detector (hidden by panel.css), from the press of Scan until the detector has anything else to say;
+ * Align check and Heat map draw nothing under it. Nothing shows for the first half second, so a quick check goes straight
+ * to its results. How long one takes isn't known: the line only goes round. One element, moved by script and put back
+ * after a redraw, so a redraw restarts neither the line nor the wait.
+ * The rule core runs in the extension's offscreen document, which can share this page's thread and hold it for most of a
+ * scan: only transform and opacity on layers of their own go on moving then, never a mask or anything stepped from here.
+ */
+const reading = { box: null, on: false, moves: [], back: null };
+const EASE_OUT = 'cubic-bezier(.333, 1, .667, 1)';
+function read() {
+  const at = COPY.out.scanning[pre.out] ? app.querySelector('.out-body') : null;
+  const scan = pre.out === 'slop' ? document.getElementById('panel-scan') : at?.firstElementChild ?? app;
+  if (typeof scan?.animate !== 'function') return;
+  const stop = () => { for (const move of reading.moves) move.cancel(); reading.moves = []; };
+  const rest = () => { reading.box.classList.remove('on'); reading.box.querySelector('p').textContent = ''; };
+  if (!at) {
+    if (reading.box) { stop(); rest(); reading.box.remove(); }
+    reading.on = false;
+    return;
+  }
+  if (!reading.box) {
+    reading.box = el('div', { class: 'reading' }, el('p', { role: 'status' }));
+    reading.box.insertAdjacentHTML('afterbegin', READING);
+  }
+  const { box } = reading;
+  if (box.parentElement !== at) at.append(box);
+  const on = ['scanning', 'checking', 'drawing'].includes(scan.dataset.state) || 'asking' in scan.dataset;
+  if (on === reading.on) return;
+  reading.on = on;
+  if (on) {
+    stop();
+    reading.back?.cancel();
+    box.classList.add('on');
+    box.querySelector('p').textContent = COPY.out.scanning[pre.out];
+    reading.moves = [box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: still() ? 1 : 350, delay: 500, easing: EASE_OUT, fill: 'both' })];
+    if (still()) return;
+    // Down in 2.6 s, and the ink runs on out of the page before the next pass, at 3.1 s. Each layer by its own height.
+    const down = 2600 / 3100;
+    const y = (percent) => `translateY(${percent}%)`;
+    const round = { duration: 3100, delay: 500, iterations: Infinity, fill: 'backwards' };
+    const move = (part, frames) => reading.moves.push(box.querySelector(part).animate(frames, round));
+    move('.line', [{ transform: y(0), opacity: 0 }, { transform: y(6), opacity: 1, offset: .06 * down }, { transform: y(94), opacity: 1, offset: .94 * down }, { transform: y(100), opacity: 0, offset: down }, { transform: y(100), opacity: 0 }]);
+    // The window from above the page to below it, and the page in it the other way: together they come to nothing.
+    const top = [-90, 150, 242.3];
+    move('.ink', top.map((at, i) => ({ transform: y(at / 90 * 100), offset: [0, down, 1][i] })));
+    move('.ink svg', top.map((at, i) => ({ transform: y(-at / 240 * 100), offset: [0, down, 1][i] })));
+    return;
+  }
+  const seen = Number(getComputedStyle(box).opacity);
+  if (still() || seen === 0) { stop(); rest(); } else {
+    // It leaves first, so its word and the count are never read through each other.
+    const gone = box.animate([{ opacity: seen }, { opacity: 0 }], { duration: 90, fill: 'forwards' });
+    gone.onfinish = () => { stop(); rest(); };
+    reading.moves.push(gone);
+  }
+  // Not one of `moves`: the picture's end would cut it short.
+  if (!still()) reading.back = scan.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, delay: seen ? 70 : 0, easing: EASE_OUT, fill: 'backwards' });
+}
+// The detector says what it is doing in its own attributes (popup/popup.js).
+if (globalThis.MutationObserver && document.getElementById('panel-scan')) new MutationObserver(() => { reachable(); read(); }).observe(document.getElementById('panel-scan'), { attributes: true, attributeFilter: ['data-state', 'data-asking'] });
 
 /** Signed out from the panel: the account as the worker then says it, else simply signed out. */
 async function signOut() {
   const answer = await chrome.runtime.sendMessage({ account: 'sign-out' }).catch(() => null);
   account = answer?.ok === true && answer.available === true ? answer : { ...account, signedIn: false };
+  // From any screen with the cog: the next person to sign in starts at the home.
+  if (screen() === 'end') ended = true;
+  // A plan, or one still being made (`plan` drops its answer once the screen has gone), goes with the account.
+  if (['signed-out', 'make', 'history', 'personas', 'planning', 'plan'].includes(pre.screen)) pre.screen = 'home';
+  pre.plan = null;
   pre.personas = undefined;
   pre.apps = undefined;
   pre.menu = false;
@@ -1475,12 +2293,17 @@ function relook() {
   void knowAccount(screen() === 'not-pro' ? settled : undefined);
 }
 
-/** Signed in without Impeccable Pro, by the server's word: Scan, then Get Pro and another account. */
-const notPro = () => [scanTop(), scanBox(), el('div', { class: 'foot' }, el('p', { class: 'task', text: COPY.notPro.line }),
-  button('get-pro', COPY.notPro.getPro, 'gold full', () => { awaitPro(); void chrome.runtime.sendMessage({ account: 'get-pro' }).catch(() => undefined); }),
-  button('another-account', COPY.notPro.other, 'sec full', () => { void signOut(); }))];
+/** Get Pro: the checkout in a tab beside the panel, and the account asked again until Pro lands. */
+function getPro() {
+  awaitPro();
+  void chrome.runtime.sendMessage({ account: 'get-pro' }).catch(() => undefined);
+}
+/** Signed in without Impeccable Pro, by the server's word: the home of tools, its Journeys tile Get Pro, and one line under it. */
+const noProFoot = () => el('p', { class: 'no-pro' }, COPY.notPro.line, ' ',
+  el('button', { type: 'button', 'data-act': 'another-account', onclick: () => { void signOut(); }, text: COPY.notPro.other }));
+const notPro = () => signedOut();
 
-/** No account here (the store build, or a server not yet offering sign-in): the detector alone. */
+/** No account here (a server not yet offering sign-in): the detector alone. */
 const terminal = () => [scanTop(), scanBox()];
 
 /* ------------------------------ first run ------------------------------ */
@@ -1528,18 +2351,36 @@ function screen() {
   return pre.screen;
 }
 
-const SCREENS = { loading, walking: walkingScreen, end, terminal, 'signed-out': signedOut, 'not-pro': notPro, connected, home, make: maker, planning, plan: planned, scan };
+const SCREENS = { loading, walking: walkingScreen, end, terminal, 'signed-out': signedOut, 'not-pro': notPro, connected, home, make: maker, planning, plan: planned };
+
+/**
+ * The mark over an empty panel, while a screen has nothing to draw yet. It is beside the screens, not in one, so a
+ * redraw, or the personas' wait after the account's, leaves it as it is. panel.css holds it back at first: a quick load
+ * shows none. The screen that ends the wait fades in, after the mark's own fade if the mark was showing.
+ */
+let waiting = null;
+function wait(on) {
+  if (on === Boolean(waiting)) return;
+  if (on) { waiting = el('div', { class: 'opening', 'aria-hidden': 'true' }, mark('mark')); document.body.append(waiting); return; }
+  const gone = waiting;
+  waiting = null;
+  if (still() || typeof app.animate !== 'function') { gone.remove(); return; }
+  const seen = Number(getComputedStyle(gone).opacity);
+  gone.animate([{ opacity: seen }, { opacity: 0 }], { duration: 180, fill: 'forwards' }).onfinish = () => gone.remove();
+  app.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, delay: 170 * seen, easing: 'cubic-bezier(.333, 1, .667, 1)', fill: 'backwards' });
+}
 
 function render() {
   const shown = screen();
   if (shown !== voiceAt) hush();
-  // Away from Scan (a walk starting, signing out), the Alignment marks leave the page with it.
-  if (shown !== 'scan' && (aligned || viewed || (pre.lens ?? 'design') !== 'design')) leaveLens();
-  // The account popover belongs to the home, and signed out to that screen: another screen closes it.
-  if (shown !== 'home' && shown !== 'loading' && shown !== 'signed-out') pre.menu = false;
+  // Away from a check (a walk starting, signing out), what it drew leaves the page with it.
+  if (!(toolsHome(shown) && outLens())) leaveLens();
+  // The account popover belongs to the screens that have the cog: another screen closes it.
+  if (!['home', 'planning', 'signed-out', 'not-pro', 'terminal', 'make', 'history', 'personas', 'end'].includes(shown)) pre.menu = false;
   // The moment's time runs from when it is first drawn; a stand-in holds it.
   // Back to no Pro (a Scan walk over) within Get Pro's ten minutes: asked again, as before.
   if (shown === 'not-pro' && !proTimer && Date.now() < proUntil) proAgain();
+  tickAsk();
   if (shown === 'connected' && !connectedFor && !stubbed) connectedFor = setTimeout(() => { pre.connected = false; connectedFor = null; render(); }, CONNECTED_MS);
   const focused = document.activeElement?.getAttribute?.('data-act');
   // The task box keeps its caret across a redraw, as anything else focused keeps its focus.
@@ -1553,8 +2394,8 @@ function render() {
   body.dataset.reason = view.state === 'failed' ? view.failure?.reason ?? '' : '';
   app.className = `screen screen-${shown}`;
   // Scan's box lives in the page, not in a screen: put it back in the body before the screens are swapped, or it goes with them.
-  // The Alignment lens draws in its place, so it goes back too.
-  if (!SCANS.has(shown) || (shown === 'scan' && (pre.lens ?? 'design') !== 'design')) { const box = document.getElementById('panel-scan'); if (box && box !== app) { box.hidden = true; if (box.parentElement !== document.body) document.body.append(box); } }
+  // Another tool draws in its place, so it goes back too.
+  if (!SCANS.has(shown) || (toolsHome(shown) && pre.out !== 'slop')) { const box = document.getElementById('panel-scan'); if (box && box !== app) { box.hidden = true; if (box.parentElement !== document.body) document.body.append(box); } }
   // A step list the person scrolled away from its top (the current step) stays where they put it as new steps come.
   const list = app.querySelector('.sofar');
   const kept = list && list.scrollTop > 4 ? { top: list.scrollTop, height: list.scrollHeight } : null;
@@ -1566,10 +2407,21 @@ function render() {
   stepMoves = [];
   if (steps >= 0) drawn[steps] = keepSteps(list, drawn[steps]);
   app.replaceChildren(...drawn);
+  if (shown === 'home') trimAbout();
+  wait(drawn.length === 0);
+  // While Slop check is open the detector scans each page it comes to by itself (popup/popup.js `auto`).
+  const detector = document.getElementById('panel-scan');
+  const auto = onSlop();
+  if (!auto && prefs.length && prefs[0].parentElement?.id !== 'scan-prefs') document.getElementById('scan-prefs')?.prepend(...prefs);
+  if (detector?.dataset && (detector.dataset.auto === 'yes') !== auto) {
+    if (auto) detector.dataset.auto = 'yes'; else delete detector.dataset.auto;
+    detector.dispatchEvent?.(new Event('auto'));
+  }
+  read();
   const now = kept && app.querySelector('.sofar');
   if (now) now.scrollTop = kept.top + (now.scrollHeight - kept.height);
   if (steps >= 0) ease(drawn[steps], was);
-  for (const box of [...app.querySelectorAll('textarea.text'), ...app.querySelectorAll('ul.hist')]) { fade(box); box.addEventListener('scroll', () => fade(box)); box.addEventListener('input', () => fade(box)); }
+  for (const box of [...app.querySelectorAll('textarea.text'), ...app.querySelectorAll('.groups')]) { fade(box); box.addEventListener('scroll', () => fade(box)); box.addEventListener('input', () => fade(box)); }
   if (focused) app.querySelector(`[data-act="${focused}"]`)?.focus();
   if (caret) app.querySelector('[data-act="task"]')?.setSelectionRange?.(...caret);
 }
@@ -1581,19 +2433,41 @@ async function look() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
   here = tab?.id ?? null;
   hereUrl = tab?.url ?? '';
+  pageLoading = tab?.status === 'loading';
+}
+
+/**
+ * The worker's word on the account. One that decides nothing (no answer, or the server not heard in time: `undecided`)
+ * keeps what the panel had, Scan alone at first, and is asked again, later each time, until one does: a cold server
+ * after a reload still gets its Sign in with Pro.
+ */
+let againMs = 0;
+let againTimer = null;
+function take(answer) {
+  if (answer?.ok === true && answer.undecided !== true) { account = answer.available === true ? answer : null; againMs = 0; return; }
+  if (account === undefined) account = null;
+  if (againTimer) return;
+  againMs = Math.min(againMs * 2 || 2000, 30_000);
+  againTimer = setTimeout(() => { againTimer = null; void knowAccount(); }, againMs);
 }
 
 /** `taken`: whether to take this answer; every answer, but for Get Pro's rechecks. */
+/** The newer version's link the home last drew (null for none): a line held back while the person typed is drawn later. */
+let drawnUpdate = null;
 async function knowAccount(taken = () => true) {
   const answer = await chrome.runtime.sendMessage({ account: 'status' }).catch(() => null);
   if (!taken(answer)) return;
   // Pro come just now (Get Pro paid for) counts as just signed in: no personas were asked for without it.
   const was = account?.signedIn === true && account.pro !== false;
   const before = screen();
-  account = answer?.ok === true && answer.available === true ? answer : null;
+  take(answer);
   if (account?.signedIn === true && account.pro !== false && (!was || pre.personas === null)) void loadPersonas();
-  // Drawn again only when the screen changes: a redraw would take the task box from under the person's typing.
-  if (screen() !== before) render();
+  // Drawn again only when the screen changes, or a newer version's line comes or goes while nobody is typing (Greptile on
+  // #1961): a redraw would take the task box, or Make a persona's description, from under the person's typing.
+  // Against the line as last drawn, not the answer before: one held back while the person typed is drawn on the next
+  // answer that comes while they don't (Greptile on #1961).
+  const typing = ['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName);
+  if (screen() !== before || (!typing && screen() === 'home' && (account?.update?.link ?? null) !== drawnUpdate)) render();
 }
 
 /** The walk's results page, as the worker kept it: only on the walk's own server (handoff.js `resultLink`). */
@@ -1615,7 +2489,7 @@ async function start() {
     if (PRE[stub]?.levels) { voice = { stop() { voice = null; pre.levels = null; render(); }, drop() {}, retype() {} }; voiceAt = PRE[stub].screen ?? 'home'; }
     view = STUBS[stub] ?? STUBS.idle;
     Object.assign(pre, { history: HISTORY }, PRE[stub] ?? PRE.home);
-    account = { signedIn: stub !== 'signed-out' && stub !== 'signing-in', pro: stub !== 'not-pro', email: 'dana@example.com' };
+    account = { signedIn: stub !== 'signed-out' && stub !== 'signing-in', pro: stub !== 'not-pro', email: 'dana@example.com', ...(stub === 'home-update' ? { update: { version: '1.5.0.2', link: 'https://impeccable.reviews/app/-/settings/plan' } } : {}) };
     if (pre.personas?.length) choose(pre.pick);
     walker = picked();
     walkUrl = 'https://impeccable.reviews/app/tidy/outings/o-7f3a';
@@ -1630,10 +2504,15 @@ async function start() {
     // An agent's run that opened this panel is over (agent.js `leavePanel`): it closes, as it was before. Only the
     // extension's own worker says so.
     chrome.runtime.onMessage?.addListener((message, sender) => {
+      if (message?.action === 'views-moved' && sender.id === chrome.runtime.id) { if (heat && sender.tab?.id === heat.tab) void workHeat(); }
+      // The pointer back on the page, or a press there, which lets go of what is selected (the page has already).
+      if (message?.action === 'page-pointer-active' && sender.id === chrome.runtime.id && checked && message.tabId === checked.tab) { if (message.pressed) alignCards?.letGo(true); else if (!markPointed) alignCards?.leave(true); }
+      if (message?.action === 'align-point' && sender.id === chrome.runtime.id && checked?.rows && sender.tab?.id === checked.tab) pointMark(message);
       if (message?.agentPanel !== 'close' || sender.id !== chrome.runtime.id || sender.tab) return;
       void chrome.windows?.getCurrent?.().then((mine) => { if (mine?.id === message.windowId) globalThis.close?.(); }).catch(() => undefined);
     });
     act = async (action) => {
+      if (sitePrompt && (action === 'once' || action === 'always') && Date.now() < sitePromptReadyAt) return;
       pre.refused = null;
       const answer = await chrome.runtime.sendMessage({ control: action }).catch(() => null);
       // Continue or hand-back refused (the sign-in still shows): the pause as it stands, drawn again with why, focus kept.
@@ -1649,10 +2528,16 @@ async function start() {
       // Signed in from the popup while the panel is open.
       if (changes.connected?.newValue === true) { connect(); void knowAccount().then(render); }
       if (!changes.view) return;
+      const wasLive = isLive(view);
       view = changes.view.newValue ?? emptyView(false);
+      // A standalone site-approval popup closes as soon as its question is answered or gone.
+      if (sitePrompt && !view.ask) { globalThis.close?.(); return; }
+      if (wasLive && !isLive(view)) void historyAfterWalk();
+      // The end's count as its review settles it: `finish` may come before or after the tab is let go.
+      void settleEnd();
       // A refusal is said only for the pause it was refused at: gone once the walk goes on or ends.
       if (view.state !== 'paused' && view.state !== 'takeover') pre.refused = null;
-      if (isLive(view)) ended = false;
+      if (isLive(view)) { ended = false; pre.settled = null; }
       render();
     });
     // Another address may be another app's: its personas, or the defaults.
@@ -1664,14 +2549,61 @@ async function start() {
       settling = setTimeout(() => { if (siteOf(hereUrl) !== asked && screen() === 'home' && pre.personas !== undefined && account?.signedIn === true && account.pro !== false) void loadPersonas(); }, 500);
     };
     // Without Pro, back from another tab or the tab gone elsewhere (paid there, maybe): asked again.
-    chrome.tabs.onActivated.addListener(() => { if (screen() === 'not-pro') relook(); void look().then(() => { moved(); render(); }); });
+    chrome.tabs.onActivated.addListener(() => { movedAt = 0; if (screen() === 'not-pro') relook(); void look().then(() => { moved(); turned(); render(); }); });
     // Scan, and the screens before Pro, name the tab's site: drawn again only when the site changes, as a redraw moves its box.
-    // A page that loaded again (a reload keeps its address) took the views' overlay with it, and its thumbnails are of
-    // the page before: the Views lens draws it again once it has loaded.
-    chrome.tabs.onUpdated?.addListener((tabId, change) => { if (tabId === here && change.status === 'complete' && viewed?.state === 'drawn' && pre.lens === 'views' && screen() === 'scan') void drawViews(); });
-    chrome.tabs.onUpdated?.addListener((tabId, change) => { if (tabId === here && change.url) { if (screen() === 'not-pro') relook(); const site = hostOf(hereUrl) !== hostOf(change.url); hereUrl = change.url; moved(); if ((pre.screen === 'home' || ((pre.screen === 'scan' || SCANS.has(screen())) && (site || (pre.lens ?? 'design') !== 'design'))) && !isLive(view)) render(); } });
+    // Only the #fragment moved (a page that marks its section in the address as it scrolls): the same page, nothing to draw.
+    // Chrome sends it with a status, as it does a load: `loading` and the address, then `complete`.
+    // A page that loaded again (a reload keeps its address) took what a check drew with it: the check runs again once it
+    // has loaded, as does one that failed on a page just arrived. Off the screen, none is kept (`leaveLens`).
+    chrome.tabs.onUpdated?.addListener((tabId, change) => {
+      if (tabId !== here) return;
+      const within = change.url && change.url !== hereUrl && pageOf(change.url) === pageOf(hereUrl);
+      if (change.status === 'loading' && !within) pageLoading = true;
+      if (change.status === 'complete' && pageLoading) {
+        pageLoading = false;
+        pageLoads += 1;
+        if (checked && (checked.state !== 'checking' || checked.held)) void runCheck();
+        if (heat && !heat.port) void openHeat();
+        if (focus?.state === 'failed' || (focus?.state === 'on' && !focus.port)) void openFocus(); else lookOver();
+      }
+      if (within) hereUrl = change.url;
+      if (within || !change.url) return;
+      movedAt = Date.now();
+      if (screen() === 'not-pro') relook();
+      const site = hostOf(hereUrl) !== hostOf(change.url);
+      hereUrl = change.url;
+      moved();
+      if ((screen() === 'home' || (SCANS.has(screen()) && (site || (toolsHome() && outLens() === 'check')))) && !isLive(view)) render();
+    });
     const [{ view: kept }, { connected: just } = {}] = await Promise.all([chrome.storage.session.get('view'), Promise.resolve(chrome.storage.session.get('connected')).catch(() => ({})), look(), knowWalk()]);
+    // Register this tab-scoped panel with the toolbar so clicking the icon again toggles it closed and closing disables it.
+    // Skip for standalone site-approval popup windows so closing them never touches tab sidePanel options.
+    if (!sitePrompt && Number.isInteger(here)) ownTab ??= here;
+    if (!sitePrompt && ownTab !== null && typeof chrome.runtime?.connect === 'function') {
+      let panelClosing = false;
+      addEventListener('pagehide', () => { panelClosing = true; });
+      const registerPanel = () => {
+        if (panelClosing || !chrome.runtime?.id) return;
+        const connectedAt = Date.now();
+        try {
+          const panelPort = chrome.runtime.connect({ name: 'panel-tab' });
+          panelPort?.onMessage?.addListener((message) => {
+            if (message?.close === true) {
+              panelClosing = true;
+              globalThis.close?.();
+            }
+          });
+          panelPort?.onDisconnect?.addListener(() => {
+            if (!panelClosing && chrome.runtime?.id && Date.now() - connectedAt > 250) setTimeout(registerPanel, 0);
+          });
+          panelPort?.postMessage({ tabId: ownTab });
+        } catch { /* worker unavailable */ }
+      };
+      registerPanel();
+    }
     if (kept?.v === 1) view = kept;
+    if (sitePrompt && !view.ask) { globalThis.close?.(); return; }
+    void settleEnd();
     if (just === true) connect();
     if (!(await chrome.storage.local.get('firstRunSeen').catch(() => ({}))).firstRunSeen) pre.screen = 'before';
     // Asked again whenever the panel is looked at: a sign-in in the popup shows here.
@@ -1683,8 +2615,8 @@ async function start() {
 }
 
 // The panel closing ends the mic: the recognition and the stream the bars read.
-// The panel closing ends the Alignment lens too: its marks, spotlight and the detector's hidden outlines leave the page.
+// The panel closing ends a check too: what it drew leaves the page.
 addEventListener('pagehide', () => hush());
-addEventListener('pagehide', () => { if (aligned || viewed || (pre.lens ?? 'design') !== 'design') leaveLens(); });
+addEventListener('pagehide', () => leaveLens());
 
 void start();
