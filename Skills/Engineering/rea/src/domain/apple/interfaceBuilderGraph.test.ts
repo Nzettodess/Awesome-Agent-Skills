@@ -235,7 +235,6 @@ describe("keyed archive objects with unresolved classes", () => {
       ],
       $top: { root: { CF$UID: 3 } },
     });
-    // The class descriptor and the scalar are not archived objects.
     expect(parsed.objects).toMatchObject([
       {
         id: "1",
@@ -665,8 +664,6 @@ describe("Interface Builder hierarchy record limits", () => {
   });
 
   it("stays complete when the identified records exactly reach the object limit", () => {
-    // The root and both objects fill the three graph nodes; the third
-    // hierarchy record reaches the hierarchy limit and has a structural child.
     const result = analyze(
       [
         { objectID: "a", children: [{ objectID: "b", children: [] }] },
@@ -688,8 +685,6 @@ describe("Interface Builder hierarchy record limits", () => {
 
 describe("keyed archive object references", () => {
   it("keeps referenced objects as stubs so shared and cyclic references stay finite", () => {
-    // Each view references its window, superview, and next key view, so
-    // inlining references would expand the table into an exponential tree.
     const viewCount = 40;
     const views = Array.from({ length: viewCount }, (_, index) => ({
       $class: { CF$UID: 1 },
@@ -947,6 +942,39 @@ describe("keyed archive class identity", () => {
     });
     expect(inheritedConnector.connections).toMatchObject([
       { kind: "other", source_id: "1", destination_id: "1" },
+    ]);
+  });
+
+  it("keeps an authored className apart from the archive's class", () => {
+    const $class = { CF$UID: 4 };
+    const { graph } = analyzeDocument("Main.nib", "nib", {
+      $archiver: "NSKeyedArchiver",
+      $version: 100000,
+      $objects: [
+        "$null",
+        { $class, className: "StoredLabel", title: "descriptor first" },
+        { className: "StoredLabel", title: "field first", $class },
+        { $class, title: "without authored className" },
+        {
+          $classname: "ArchiveProbeView",
+          $classes: ["ArchiveProbeView", "NSObject"],
+        },
+      ],
+      $top: { root: { CF$UID: 1 } },
+    });
+    const facts = {
+      interface_builder_object_id: expect.any(String),
+      class_name: "ArchiveProbeView",
+    };
+
+    expect(
+      graph.nodes
+        .filter(({ kind }) => kind === "view")
+        .map(({ attributes }) => attributes),
+    ).toEqual([
+      { ...facts, className: "StoredLabel", title: "descriptor first" },
+      { ...facts, className: "StoredLabel", title: "field first" },
+      { ...facts, title: "without authored className" },
     ]);
   });
 
@@ -1265,7 +1293,6 @@ it("states each object's class, label, and ID once", () => {
       id: "button",
       class_name: "UIButton",
       name: "Build",
-      // Values that differ from the canonical fields stay as authored.
       attributes: { class: "UIButton", title: "Build", objectID: "authored" },
     }),
   ]);

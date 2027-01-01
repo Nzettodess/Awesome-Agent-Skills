@@ -9,10 +9,9 @@
  * the constant. The agent then grepped the name and opened every hit to name
  * its function: more tokens than not having codegraph at all.
  *
- * This answer is the definition's source and every line that depends on it,
- * each with the symbol it sits in and the line's text, so neither the grep nor
- * the Reads have anything left to find. It is as long as the symbol's use is,
- * not as long as the budget.
+ * This answer shows the definition and groups its reference sites by relation.
+ * It includes source excerpts where available and limits listings to fit the
+ * answer budget.
  */
 import type CodeGraph from '../index';
 import type { Edge, Node, NodeKind } from '../types';
@@ -231,8 +230,12 @@ export interface OneSymbolContext {
   maxChars: number;
   /** Source characters the definitions' bodies may take, together. */
   bodyChars: number;
-  /** A file's lines, or null when unreadable or changed on disk since it was indexed. */
+  /** Source lines for reference sites, available only when the file is indexed. */
   readLines: (filePath: string) => readonly string[] | null;
+  /** Source lines for a definition, or null when withheld, unreadable or changed. */
+  readDefinitionLines: (filePath: string) => readonly string[] | null;
+  /** Whether the answer may show only indexed metadata for this config file. */
+  isConfigFile: (filePath: string) => boolean;
   /** Whether a symbol is test code (by its file, or a test block inside one). */
   isTest: (node: Node) => boolean;
   /** The label a synthesized (dynamic-dispatch) edge carries, or null for a parsed one. */
@@ -330,7 +333,7 @@ const CALLABLE_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>(['function', 'me
  * with its handling for files that changed since indexing.
  */
 export function renderOneSymbolAnswer(ctx: OneSymbolContext, name: string, defs: readonly Node[]): OneSymbolAnswer | null {
-  if (defs.some((d) => ctx.readLines(d.filePath) === null)) return null;
+  if (defs.some((d) => !ctx.isConfigFile(d.filePath) && ctx.readDefinitionLines(d.filePath) === null)) return null;
   const collected = defs.map((def) => ({
     def,
     refs: collectReferenceSites(ctx.cg, def, {
@@ -393,7 +396,7 @@ function compose(
   const perDefCaps = collected.length === 1 ? caps : halve(caps);
 
   if (collected.length > 1) {
-    out.push(`**${collected.length} definitions named \`${name}\`** — each with every place that depends on it.`, '');
+    out.push(`**${collected.length} definitions named \`${name}\`**`, '');
   }
   for (const [i, { def, refs }] of collected.entries()) {
     if (i > 0) out.push('---', '');
@@ -429,32 +432,36 @@ function renderDefinition(
   const summary = usageSites.length > 0
     ? `${plural(usageSites.length, 'site')} in ${plural(usageFiles.size, 'file')} ${usageSites.length === 1 ? 'depends' : 'depend'} on it${tests.length > 0 ? `, plus ${plural(tests.length, 'site')} in tests` : ''}`
     : tests.length > 0
-      ? `no references outside tests; ${plural(tests.length, 'site')} in tests`
-      : refs.unlinkedTotal > 0
-        ? `no reference the index could tie to it; same-named ones it could not tie to any definition are listed below`
-        : 'nothing in the index refers to it';
+      ? `usage found only in tests (${plural(tests.length, 'site')})`
+      : 'no usage sites found for this definition';
   let memberNames = new Set<string>();
   if (MEMBER_CONTAINER_KINDS.has(def.kind)) {
     try { memberNames = new Set(cg.getChildren(def.id).map((c) => c.name)); } catch { /* none */ }
   }
-  out.push(`**\`${displayName(def)}\`** (${kindLabel}) — defined at \`${def.filePath}:${def.startLine}\`; ${summary}.`, '');
+  const locationLabel = ctx.isConfigFile(def.filePath) ? 'indexed at' : 'defined at';
+  out.push(`**\`${displayName(def)}\`** (${kindLabel}) — ${locationLabel} \`${def.filePath}:${def.startLine}\`; ${summary}.`, '');
 
-  // The definition's source.
-  const lines = ctx.readLines(def.filePath)!;
-  out.push(`**\`${def.filePath}\`** — \`${def.name}\`, line${end > def.startLine ? 's' : ''} ${span}`, '');
-  const body = definitionSource(ctx, def, lines, bodyChars, caps.members);
-  out.push('```' + (def.language || ''), body.text, '```');
-  if (body.note) out.push(body.note);
-  out.push('');
-  if (body.cut) {
-    out.push(`> Some file sections were trimmed for size: the rest of \`${def.name}\` is one \`codegraph_explore\`${ctx.nodeServed ? ' (or `codegraph_node`)' : ''} away, with the line range named where the body stops.`, '');
-  }
-  if (body.shownTo >= body.shownFrom) {
-    shown.push({ filePath: def.filePath, start: body.shownFrom, end: body.shownTo, chars: body.text.length });
+  // Configuration definitions already have their key and location above.
+  const lines = ctx.readDefinitionLines(def.filePath);
+  if (lines) {
+    out.push(`**\`${def.filePath}\`** — \`${def.name}\`, line${end > def.startLine ? 's' : ''} ${span}`, '');
+    const body = definitionSource(ctx, def, lines, bodyChars, caps.members);
+    out.push('```' + (def.language || ''), body.text, '```');
+    if (body.note) out.push(body.note);
+    out.push('');
+    if (body.cut) {
+      out.push(`> Some file sections were trimmed for size: the rest of \`${def.name}\` is one \`codegraph_explore\`${ctx.nodeServed ? ' (or `codegraph_node`)' : ''} away, with the line range named where the body stops.`, '');
+    }
+    if (body.shownTo >= body.shownFrom) {
+      shown.push({ filePath: def.filePath, start: body.shownFrom, end: body.shownTo, chars: body.text.length });
+    }
+  } else {
+    out.push('_Configuration values withheld._', '');
   }
 
   // Production sites, by relation.
   const listed = usageSites.slice(0, caps.sites);
+  let sourceExcerpts = 0;
   let holders = 0;
   for (const relation of ['extends', 'implements', 'overrides', 'instantiates', 'calls', 'uses'] as const) {
     const group = listed.filter((s) => s.relation === relation);
@@ -464,7 +471,9 @@ function renderDefinition(
     out.push(`**${RELATION_TITLE[relation]}** (${plural(total, 'site')}, ${plural(groupFiles, 'file')})`);
     for (const site of group) {
       files.add(site.filePath);
-      out.push(`- ${siteLine(ctx, site)}${redefinedNote(cg, site, memberNames)}`);
+      const excerpt = site.line > 0 ? siteText(ctx.readLines(site.filePath), site.line) : null;
+      if (excerpt !== null) sourceExcerpts++;
+      out.push(`- ${siteLine(ctx, site, excerpt)}${redefinedNote(cg, site, memberNames)}`);
       if (holders < caps.holders && site.owner && HOLDER_KINDS.has(site.owner.kind) && site.owner.id !== def.id) {
         const next = holderLine(ctx, memo, site.owner, caps.holderSites, files);
         if (next) { out.push(`  - ${next}`); holders++; }
@@ -553,12 +562,9 @@ function renderDefinition(
   }
 
   const total = usageSites.length + tests.length;
-  const unlinkedPart = refs.unlinkedTotal > 0 ? ', plus the same-named references it could not tie to a definition' : '';
-  out.push(total === 0 && refs.unlinkedTotal === 0
-    ? `> The index holds no reference to \`${def.name}\` anywhere in the code.`
-    : total === 1
-      ? `> This is the one place the index holds that refers to \`${def.name}\`, with its line${unlinkedPart}. Treat this as the grep for the name and a Read of the site.`
-      : `> These are all ${total} places the index holds that refer to \`${def.name}\`, each with its line${unlinkedPart}. Treat this as the grep for the name and a Read of every site.`, '');
+  if (total > 0) {
+    out.push(`> Source excerpts shown for ${sourceExcerpts} of ${plural(total, 'usage site')} found for this definition.`, '');
+  }
 }
 
 /**
@@ -578,10 +584,9 @@ function redefinedNote(cg: CodeGraph, site: ReferenceSite, memberNames: Readonly
 }
 
 /** `ModelAdmin._changeform_view` — `options.py:2070`: `if to_field and not …` */
-function siteLine(ctx: OneSymbolContext, site: ReferenceSite): string {
+function siteLine(ctx: OneSymbolContext, site: ReferenceSite, text: string | null): string {
   const where = `\`${site.filePath}${site.line > 0 ? `:${site.line}` : site.owner ? `:${site.owner.startLine}` : ''}\``;
   const who = site.owner ? `\`${displayName(site.owner)}\` — ` : '';
-  const text = site.line > 0 ? siteText(ctx.readLines(site.filePath), site.line) : null;
   const synth = site.edge ? ctx.synthNote(site.edge) : null;
   return `${who}${where}${text ? `: ${inlineCode(text)}` : ''}${synth ? ` [${synth}]` : ''}`;
 }

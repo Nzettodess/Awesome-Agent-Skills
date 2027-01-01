@@ -1,5 +1,6 @@
 import { viewParentIdentity } from "./viewParentIdentity.js";
-import { uniqueSorted } from "../canonicalOrdering.js";
+import { compareUnicodeCodePoints } from "../unicodeCodePointOrder.js";
+import { sortRowsSteps } from "../canonicalOrdering.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import { z } from "zod";
 
@@ -11,6 +12,19 @@ export const analysisViewCoverageSchema = z.strictObject({
   exhausted: z.boolean(),
 });
 
+const unknownViewCoverageSchema = z.strictObject({
+  status: z.literal("unknown"),
+  examined: z.literal(0),
+  total: z.null(),
+  next_offset: z.null(),
+  exhausted: z.null(),
+});
+
+export const unknownableViewCoverageSchema = z.union([
+  analysisViewCoverageSchema,
+  unknownViewCoverageSchema,
+]);
+
 const unavailableViewCoverageSchema = z.strictObject({
   status: z.literal("unavailable"),
   examined: z.literal(0),
@@ -19,7 +33,6 @@ const unavailableViewCoverageSchema = z.strictObject({
   exhausted: z.literal(false),
 });
 
-/** Only views with nullable collections can report unavailable page coverage. */
 export const nullableCollectionViewCoverageSchema = z.discriminatedUnion(
   "status",
   [analysisViewCoverageSchema, unavailableViewCoverageSchema],
@@ -27,7 +40,15 @@ export const nullableCollectionViewCoverageSchema = z.discriminatedUnion(
 
 export type AnalysisViewCoverage = z.output<typeof analysisViewCoverageSchema>;
 
-/** Unrecorded or inapplicable collections have no known total or continuation. */
+export const unknownViewCoverage = (): z.output<
+  typeof unknownViewCoverageSchema
+> => ({
+  status: "unknown",
+  examined: 0,
+  total: null,
+  next_offset: null,
+  exhausted: null,
+});
 export const unavailableViewCoverage = (): z.output<
   typeof unavailableViewCoverageSchema
 > => ({
@@ -38,12 +59,6 @@ export const unavailableViewCoverage = (): z.output<
   exhausted: false,
 });
 
-/**
- * Coverage for a summary, facet, or single selected object that returns every
- * record of its source collection. The view examined exactly the records it
- * returns; whether the producer's collection is complete stays in the parent
- * Evidence's own coverage and limitations.
- */
 export const completeWithinViewCoverage = (
   returned: number,
 ): AnalysisViewCoverage => ({
@@ -54,7 +69,6 @@ export const completeWithinViewCoverage = (
   exhausted: true,
 });
 
-/** Coverage for a stable page, including an offset past the collection. */
 export const pageViewCoverage = (
   offset: number,
   examined: number,
@@ -70,7 +84,6 @@ export const pageViewCoverage = (
   };
 };
 
-/** Pair a page's selected items with coverage over all matching rows. */
 export const selectedViewPage = <
   Page extends { readonly rows: readonly unknown[]; readonly total: number },
 >(
@@ -81,7 +94,6 @@ export const selectedViewPage = <
   coverage: pageViewCoverage(offset, rows.length, total),
 });
 
-/** Project a byte-limited items page while retaining its request context. */
 export const byteBoundedItemsPage = <
   Context extends { readonly view: { readonly offset: number } },
   Page extends {
@@ -97,64 +109,182 @@ export const byteBoundedItemsPage = <
   return { ...context, items, byte_limited: page.byte_limited, coverage };
 };
 
-/** Per-field repeated MCP message budget, independent of the selected page. */
 export const ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT = 256 * 1024;
 
-// A UTF-16 unit needs at most six JSON bytes, or twelve when that JSON is
-// escaped into MCP text. Reserve both forms across three Evidence projections.
-// This upper bound rejects giant messages without allocating their JSON copies.
 const messageWireBytes = (value: string): number => (value.length * 18 + 6) * 3;
 
-/** Deduplicate and bound messages by count and repeated serialized bytes. */
+function* collectMessages(
+  values: Iterable<string>,
+  checkpoint: (() => boolean) | undefined,
+): Generator<void, Set<string>> {
+  if (checkpoint === undefined) return new Set(values);
+  const unique = new Set<string>();
+  for (const value of values) {
+    if (checkpoint()) yield;
+    unique.add(value);
+  }
+  return unique;
+}
+
+interface ViewMessageSelection {
+  readonly count: number;
+  readonly messages: string[];
+}
+
+interface ViewMessageSource {
+  readonly values: Iterable<string>;
+  readonly parentEvidenceId: string;
+  readonly field: "limitations" | "unknowns";
+  readonly required: readonly string[];
+}
+
+function* selectViewMessagesSteps(
+  { values, parentEvidenceId, field, required }: ViewMessageSource,
+  checkpoint?: () => boolean,
+): Generator<void, ViewMessageSelection> {
+  const unique = yield* collectMessages(values, checkpoint);
+  const priority = yield* collectMessages(required, checkpoint);
+  for (const value of priority) {
+    if (checkpoint?.()) yield;
+    unique.add(value);
+  }
+  let totalBytes = 0;
+  const fitting: string[] = [];
+  for (const value of unique) {
+    if (checkpoint?.()) yield;
+    totalBytes += messageWireBytes(value);
+    if (totalBytes > ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT) break;
+    fitting.push(value);
+  }
+  const count = unique.size;
+  if (totalBytes <= ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT)
+    return {
+      count,
+      messages: yield* sortRowsSteps(
+        fitting,
+        compareUnicodeCodePoints,
+        checkpoint,
+      ),
+    };
+
+  const notice = (omitted: number): string =>
+    `${String(omitted)} additional ${field} omitted from this view; consult source parent Evidence ${parentEvidenceId} for the complete list (the caller-supplied record, or its retaining session).`;
+  let remaining =
+    ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT - messageWireBytes(notice(count));
+  let retained: string[] = [];
+  function* select(messages: ReadonlySet<string>): Generator<void, void> {
+    const candidates: string[] = [];
+    for (const value of messages) {
+      if (checkpoint?.()) yield;
+      if (messageWireBytes(value) <= remaining) candidates.push(value);
+    }
+    const sorted = yield* sortRowsSteps(
+      candidates,
+      compareUnicodeCodePoints,
+      checkpoint,
+    );
+    for (const value of sorted) {
+      if (checkpoint?.()) yield;
+      const bytes = messageWireBytes(value);
+      if (bytes > remaining) continue;
+      retained.push(value);
+      remaining -= bytes;
+    }
+  }
+  if (priority.size > 0) {
+    for (const value of priority) {
+      if (checkpoint?.()) yield;
+      unique.delete(value);
+    }
+    yield* select(priority);
+  }
+  yield* select(unique);
+  if (priority.size > 0)
+    retained = yield* sortRowsSteps(
+      retained,
+      compareUnicodeCodePoints,
+      checkpoint,
+    );
+  retained.push(notice(count - retained.length));
+  return { count, messages: retained };
+}
+
+const selectViewMessages = (
+  source: ViewMessageSource,
+): ViewMessageSelection => {
+  const steps = selectViewMessagesSteps(source);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+};
+
 export const boundedViewMessages = (
   values: readonly string[],
   parentEvidenceId: string,
-  field: "limitations" | "unknowns",
+  field: ViewMessageSource["field"],
   required: readonly string[] = [],
-): string[] => {
-  const priority = uniqueSorted(required);
-  const unique = uniqueSorted([...priority, ...values]);
-  const notice = (omitted: number): string =>
-    `${String(omitted)} additional ${field} omitted from this view; consult source parent Evidence ${parentEvidenceId} for the complete list (the caller-supplied record, or its retaining session).`;
-  const totalBytes = unique.reduce(
-    (total, value) => total + messageWireBytes(value),
-    0,
-  );
-  if (totalBytes <= ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT) return unique;
+): string[] =>
+  selectViewMessages({ values, parentEvidenceId, field, required }).messages;
 
-  // Reserve notice space only after proving the complete source set does not fit.
-  let remaining =
-    ANALYSIS_VIEW_MESSAGE_BYTE_LIMIT - messageWireBytes(notice(unique.length));
-  const retained = new Set<string>();
-  for (const value of [...priority, ...unique]) {
-    if (retained.has(value)) continue;
-    const bytes = messageWireBytes(value);
-    if (bytes > remaining) continue;
-    retained.add(value);
-    remaining -= bytes;
+type LimitationParent = Pick<AnalysisViewParent, "evidenceId" | "limitations">;
+type LimitationGroups = readonly (readonly string[])[];
+
+const limitationSource = (
+  parent: LimitationParent,
+  groups: LimitationGroups,
+  required: readonly string[],
+): ViewMessageSource => {
+  function* values() {
+    yield* parent.limitations;
+    for (const group of groups) yield* group;
   }
-  const omitted = unique.length - retained.size;
-  return omitted === 0
-    ? unique
-    : [...uniqueSorted([...retained]), notice(omitted)];
+  return {
+    values: values(),
+    parentEvidenceId: parent.evidenceId,
+    field: "limitations",
+    required,
+  };
 };
 
-/** Bound parent and report limitations together and link omissions to the parent Evidence. */
+export function* boundedViewLimitationsSteps(
+  parent: LimitationParent,
+  reportLimitations: readonly string[],
+  required: readonly string[] = [],
+): Generator<void, string[]> {
+  let operations = 0;
+  const selection = yield* selectViewMessagesSteps(
+    limitationSource(parent, [reportLimitations], required),
+    () => ++operations % 128 === 0,
+  );
+  return selection.messages;
+}
+
+export const selectViewLimitations = (
+  parent: LimitationParent,
+  groups: LimitationGroups = [],
+  required: readonly string[] = [],
+): ViewMessageSelection =>
+  selectViewMessages(limitationSource(parent, groups, required));
+
 export const boundedViewLimitations = (
-  parent: Pick<AnalysisViewParent, "evidenceId" | "limitations">,
-  reportLimitations?: readonly string[],
+  parent: LimitationParent,
+  reportLimitations: readonly string[] = [],
   required?: readonly string[],
 ): string[] =>
-  boundedViewMessages(
-    reportLimitations === undefined
-      ? parent.limitations
-      : [...parent.limitations, ...reportLimitations],
-    parent.evidenceId,
-    "limitations",
-    required,
-  );
+  selectViewLimitations(parent, [reportLimitations], required).messages;
 
-/** Retain parent Evidence identity, artifact coordinates, and bounded report limitations. */
+export const artifactReportIdentity = <
+  Operation extends string,
+  Digest extends string | null,
+>(
+  parent: AnalysisViewParent,
+  operation: Operation,
+  { path, sha256 }: { readonly path: string; readonly sha256: Digest },
+) => ({
+  ...viewParentIdentity(parent, operation),
+  artifact: { path, sha256 },
+});
+
 export const artifactReportContext = <
   Operation extends string,
   Digest extends string | null,
@@ -166,7 +296,6 @@ export const artifactReportContext = <
     readonly limitations: readonly string[];
   },
 ) => ({
-  ...viewParentIdentity(parent, operation),
-  artifact: { path: report.artifact.path, sha256: report.artifact.sha256 },
+  ...artifactReportIdentity(parent, operation, report.artifact),
   limitations: boundedViewLimitations(parent, report.limitations),
 });

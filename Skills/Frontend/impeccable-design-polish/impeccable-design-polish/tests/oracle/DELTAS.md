@@ -6,6 +6,19 @@ without review.
 
 Format: `- \`<case-id>\`: <what differs> (<why>)`
 
+## Logical block spacing in static scans (#1746)
+
+`cramped-padding-block-spacing.html` adds six flush cases and seven inset
+cases. The static cascade now maps `padding-block` and `margin-block`,
+including their start/end longhands, to the horizontal writing mode's
+top/bottom sides. The new JSON/text fixture goldens report only the six
+flush cases; single values, pairs, longhands and contained child margins
+clear all seven inset cases; variable pairs select their side only after
+substitution. No pre-existing antipattern fixture uses these
+block spacing properties, so their findings are unchanged.
+
+- `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, `detect-no-advisory-text`: six new cramped-padding findings from the new fixture. Existing aggregate goldens already carry accepted deltas and are intentionally not re-recorded. The type-only scope does not include this rule.
+
 ## Recorded 2026-08-17: the engine names its own commands
 
 The JS scripts printed their own file names in usage lines, directives, and
@@ -7623,6 +7636,165 @@ A signed-in Pro or Team person gets one `PLAN: pro` or `PLAN: team` part in the 
 
 Product decision (maintainer, 2026-12-04): the page `serve-question` serves is for someone choosing a look, so each card is a picture, a label, one sentence and one button, and the page no longer draws declined cards, spec lines, the card back, the register buttons or the build-path switch. The payload schema, validation and answers are unchanged. `question-schema` re-recorded from the binary and reviewed by hand: only the note's sentences that described that drawing changed (hero as captioned art on a card with no other picture; declined cards not drawn; the canon card last, or a button under the cards; the card as picture, label and thesis; the sketch shown as written in the large view; the wireframe as the card's picture; no register buttons, the steer arriving as words; no switch for `buildPath.toggle`, and a code-led round's comp not drawn). The raise-line and salience-parity sentences are gone with what they described. Every authoring and enforcement sentence is as it was.
 
+## Recorded 2026-12-07: printed command templates single-quote their values (#1841)
+
+Commands the engine prints for the agent put page, repository and free-form text in double quotes, where a shell still expands `$` and backticks. The placeholders are now single-quoted, and real values go through `literal_arg` (`docs/CLI-CONTRACT.md`, `_instructions` templates). 46 goldens re-recorded from the binary and compared word by word with their previous versions. `context-openai-key` now names `--prompt-file <prompt.txt>` where it printed `--prompt "..."`; in the others only quote characters moved. The 39 `hook-*` and `hbe-*` cases change `"<value>"`, `"<why>"` and `"*"` in the full footer, `build-phase-start-status` and `build-phase-approved-comp-edited` change `"<its first words>"`, `live-daemon-server-status-poll-complete` changes `"Short reason"`, `live-generate-local-verdicts` changes `"<visible text>"`, and `context-full-many-briefs` and `context-monorepo-target-a-many-briefs` print a plain project root without quotes.
+
 ## Recorded 2026-12-07: the static scan resolves `rem` against the root font size (#1845)
 
 The static HTML engine read every `rem` as 16px, so a page with `html { font-size: 62.5% }` was measured at 1.6 times its real text size and `tiny-text` missed 11px copy, while a 125% root had readable 14px text reported as 11.2px. `fontSize`, `letterSpacing` and `lineHeight` now resolve `rem` against the `<html>` element's computed font size (16px on the root itself and on pages with no root size), so the static scan and the URL scan agree. `resolve_length_px` is unchanged. New cases, recorded from the binary and read by hand: `detect-fixture-json-tiny-text-root-font-size-html` and `detect-fixture-text-tiny-text-root-font-size-html`, four `tiny-text` findings (11px, 11.5px, 9px, 11px) and five passes under a 62.5% root, which the URL scan reports identically. Main reports none of the four. `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-both`, `detect-no-advisory-json` and `detect-no-advisory-text` pick up the same four findings from the new fixture. They were not re-recorded here: on main they already differ from the engine on entries unrelated to this change (for example the `side-tab` description and the `line` of `astro-inset-shadow-stripe.astro`), so a re-record would carry that drift into this diff. No other fixture's findings change.
+
+## Recorded 2026-12-07: `context` drops its own bookkeeping (REN-3109)
+
+Every `context` call spent tokens on bookkeeping the agent doesn't act on. Three parts shrink, and every marker name stays the same. `RESOLVED_CONTEXT` is one line of JSON without `surfaceBriefCandidates`, because the surface brief part already lists them. `SURFACE_CONTEXT_AVAILABLE` lists each candidate as `- <primaryTarget> (also <related>)` (a brief with no target as a file to read directly), in place of pretty-printed JSON with slugs and brief paths, and points at `surface-brief list` when there are more than 12. `CONTEXT_STALE` is one line, and only `auto` and `product-deprecated-*` findings keep their summary and fix: the agent is told never to list the others, and doctor owns them. Re-recorded from the binary (`record.mjs --bin context`), keeping the 80 goldens whose stdout changed. The ten accepted-delta context cases were left as they were. Each golden was decoded and checked against its previous version by a script. Exit codes, stderr, files and every other part are unchanged. In `RESOLVED_CONTEXT`, the JSON equals the old object without `surfaceBriefCandidates` (82 parts). Each `CONTEXT_STALE` keeps its trailer and its findings' ids and paths (18 parts). Each surface list names the old candidates' targets in the same order (6 parts). `context-full-many-briefs` and `context-monorepo-target-a-many-briefs` keep the omitted line.
+
+## Recorded 2026-12-07: opting out of telemetry costs nothing (REN-3177)
+
+Decision (Loop answers 01a25207 and 01a25209): an opt-out still gets catalog worlds and the boot update check; only the choice ping and what it needs stay off. The agent notice no longer says opting out turns off world building and auto updates. Re-recorded from the binary and read by hand: `context-telemetry-notice`, differing only by the `TELEMETRY_NOTICE` line, whose quoted notice drops `That also turns off world building and auto updates` and now ends `If you'd rather opt out, just tell me (details at impeccable.style/privacy).` Because an opt-out no longer means offline, the shared invocation environment now sets `IMPECCABLE_OFFLINE=1` beside `DO_NOT_TRACK=1`, which skips the roll request and the update check; `degradedEnv` and the `context-update-*` cases clear it so they still exercise the unreachable loopback host. No other golden moved (`seed` and `context` replayed).
+
+## Recorded 2026-12-07: the free CLI never pitches Pro (REN-3177)
+
+Product decision (Paul, 7 Dec, intent-20261207T193941Z-5ebb7326): Impeccable must never feel freemium, so the free CLI names no plan and asks for no sign-in it doesn't need. Re-recorded from the binary. `cli-help` gains the `foundations` row, which is a free local command no longer hidden as Pro. The Pro commands leave help for good; `impeccable pro` lists them once sign-in is open. `status-signed-out-*` say `Not signed in. Detection and the skill work without an account.` on one line, with no login push and no Pro line. `setup-status-default` and the three `critiques-*` status cases say `on; nothing is sent while you're signed out.` instead of claiming this machine reports. Exit codes, stdout elsewhere and files are unchanged.
+
+## Recorded 2026-12-07: Loop is offered in Antigravity again (REN-3139)
+
+Loop answer 01a24f0a: Loop comes back to Antigravity with a background wait. Loop's helper waits without holding agy's TUI, and it wakes agy through its permission prompt (a new `PreToolUse` `run_command` → `permit` hook). Stop drops to 30 s, because it never holds now. Antigravity rejoins `FULL_LIFECYCLE`. Re-recorded from the binary and read by hand: `harnesses-catalog` (Antigravity's `loop.offered` turns `true`; nothing else moves), and `loop-help` and `loop-unknown-verb` (the connect usage line names `claude|codex|antigravity`; nothing else moves).
+
+`harnesses-catalog` re-recorded once loop-mac named the first Loop with the background wait: Antigravity's `wakes.since` is `0.2.6` (it was the `0.2.3` placeholder). Nothing else in the golden moved.
+
+## Recorded 2026-12-07: Loop's line tells the agent to start Live's designer (REN-2916)
+
+Paul (intent-20261207T220739Z-ffa42a9d): Live's designer starts itself; people never run `impeccable designer`. The loop switch's line, which Loop installs in each agent's rule file and Claude's session hook carries, gains one sentence: "If you start a dev server for a local site the person wants to iterate on, run impeccable designer, or better, have a dedicated sub-agent run it and take their design requests through Loop." `switches-catalog` is re-recorded, and only that line moved. The previous wording stays an alias, so an existing block still reads as `loop` and gets the new line on its next write. pristine's `src/agents/catalog.json` re-syncs from `impeccable switches --catalog` once this ships.
+
+## Recorded 2026-12-07: TASTE_APPLY only when directions are skipped and Taste is settled (REN-3182)
+
+Paul: directions are skipped only when both hold, and by default he goes wide. The new `context-taste-apply` case (skip-directions on, a settled Taste, an `apply` line in the cache) prints `TASTE_APPLY: <apply>` right after `TASTE_SETTLED`, before the `YOUR_TASTE` block. The apply line never joins that block. With either condition missing there is no `TASTE_APPLY`, which `context-taste-settled` and `context-how-we-build-*` already pin unchanged; a unit test covers all four combinations.
+
+## Recorded 2026-12-07: the DESIGN.md map carries components and type sizes (REN-3109)
+
+From pristine-design-system's REN-3109 design-system study (verdict on REN-3109, comment 4cf54b7d). With the map, agents reused a bespoke system's components no more often than without context, and never called `design-lookup`. The map now carries a capped `Components (N):` line and `Type sizes:`, and keeps `## Rules` bullets. The map cap goes from 2,400 to 2,800 bytes (about 100 tokens). The line cap stays at 280 bytes; the Components line keeps to its own 360-byte budget. `design-lookup` indexes components written in DESIGN.md, and the `Lookup:` line says when to run it. In the study this was cheaper per session overall. No committed golden changed except `context-compacted-design`, which is an accepted delta and keeps its frozen golden.
+
+## Recorded 2026-12-08: Loop is offered in Cursor again (REN-2916)
+
+So Live works for Cursor users. Cursor's `stop` hook holds while Loop waits, and Loop's helper wakes the open conversation with Cursor's `followup_message`. `harnesses-catalog` is re-recorded: Cursor's `loop.offered` turns `true` and `wakes.since` is `0.2.6` (it was `0.2.0`), the Loop its lifecycle walk passes on. Nothing else moved.
+
+## Recorded 2026-12-08: Foundations names what doesn't apply (REN-3206)
+
+New cases `foundations-library` and `foundations-library-json`: a Rust CLI repository. Its web-app, interface, migrations and deploy items used to show as `· … (not checked)` rows that could never apply. They now print as one line per reason (`Not applicable here (no web app): …`), and `--json` carries them as `notApplicable: [{id, why}]`, never also in `items`. No existing golden changed.
+
+## Recorded 2026-12-08: trim `context` boot directives, move `IMAGE_TOOLS` to image writes, and gate by `--command` (REN-2929)
+
+Follow-up to `cli/context-lean` trimming the remaining high-cost boot prose and eliminating per-boot `which`/`where` subprocess spawns: `probe_image_tools` now scans `PATH` in-process and prints `IMAGE_TOOLS` on `generate-image` and `embed-prompt` writes instead of on every `context` boot (`skill/reference/visualize.md` updated to match); `BUILD_PATH_DEFAULT`'s boot essay moves into `RESOLVED_CONTEXT.buildPath` (and `RESOLVED_CONTEXT` omits null/default optional keys); `IMAGE_GEN_AVAILABLE`, `AUTONOMY_DIRECTIVE_CHECK`, and `SUBAGENT_AUTHORIZATION` are tightened into full sentences (keeping `'Visualizing a direction before building it measurably strengthens the result.'` verbatim in both boot and `concept-seed`'s `PRESENTATION` block) and gated by `--command`; `NO_PRODUCT_MD`, `SEEDED_WORLD`, `MANUAL_DETECTOR_REQUIRED`, `INCUMBENT_WORLD_UNDOCUMENTED`, `WORLD_DISCOVERY_REQUIRED`, and `CONTEXT_STALE`'s trailer are tightened into compact full sentences. Re-recorded from the binary and verified by script + hand inspection: 94 existing goldens (85 `context-*`, 5 `embed-*`, 4 `genimg-*`) with zero changes to exit codes, stderr, or files (saving 82,473 bytes / -30.0% across the 85 `context-*` goldens on top of `cli/context-lean`; accepted-delta cases left untouched), plus 6 new goldens (`context-openai-key-with-build-path`, `context-openai-key-no-product`, `context-command-polish`, `context-command-critique`, `context-command-overdrive`, `seed-presentation-openai-key`).
+
+## Recorded 2026-12-08: design health leaves the CLI (REN-3177)
+
+Paul (Loop card 01a253ec): design health is removed from the CLI. The `health` verb, its `health.json` setting, scan counts sent to `/cli/v1/health/scans`, the scan a sign-in made of its repository and the refresh after a saved critique are gone. DESIGN.md sync stays, switched only by the `design` upload kind, and its renewal verb is renamed `health-design-refresh` → `design-refresh`. The four `health-design-{on,off,invalid,missing}` cases and goldens are deleted with the verb. `health-design-refresh-signed-out` and `-invalid` become `design-refresh-signed-out` and `-invalid`; their goldens are byte-identical (empty output, exit 0 and 1), moved, and replayed from the binary. New case, recorded from the binary and read by hand: `health-removed` (`health on` → `Unknown command: "health"` and the help pointer on stderr, exit 1). No other golden moved (`cli`, `setup`, `status`, `critiques`, `detect-fixture`, `detect-config` and `detect-scope` replayed from the binary, 0 failing).
+
+## Recorded 2026-12-08: the Foundations results upload leaves the CLI (REN-3177)
+
+Paul (Loop card 01a25422): Foundations uploads go too. A full `detect` and `impeccable foundations` no longer send `POST /cli/v1/foundations`; the `foundations` upload kind, `nextToFix` in `detect --json` and the `Next to fix:` line go with it. `impeccable foundations` prints exactly as before. No golden moved: the corpus has no signed-in scan and no `foundations` case (`design-refresh`, `health`, `cli`, `setup`, `status`, `critiques`, `detect-fixture`, `detect-config` and `detect-scope` replayed from the binary, 0 failing).
+
+## Recorded 2026-12-08: the `foundations` verb leaves the CLI
+
+Foundations is now a feature of GitHub-connected repositories in the app, matching the skill removal (#1979). The `foundations` CLI verb and `crates/cli/src/foundations*` are removed while `crates/foundations-scan` stays in the workspace for host-side scans. The `foundations-library` and `foundations-library-json` cases and goldens are deleted with the verb. `cli-help` is re-recorded from the binary without the `foundations [path]` row; new case `foundations-removed` (`impeccable foundations` -> `Unknown command: "foundations"` and the help pointer on stderr, exit 1) is recorded from the binary and read by hand. No other golden moved.
+
+## Recorded 2026-12-08: Antigravity pre-allows Impeccable MCP tools
+
+`impeccable loop connect` now writes `"mcp(impeccable/*)"` into `<root>/antigravity-cli/settings.json`'s `permissions.allow` for Antigravity (matching Codex and Cursor), managed through `crates/agents` `mcp_approvals` and removed cleanly on disconnect. `harnesses-catalog` is re-recorded from the binary: Antigravity's `loop.approvesTools` flips from `false` to `true`. Nothing else moved.
+
+## Recorded 2026-12-08: `impeccable loop connect --upgrade|--check --json` upgrades or checks hooked folders
+
+`impeccable loop connect --upgrade|--check [--agent claude|codex|antigravity|cursor] [--json]` runs an upgrade-only pass (`--upgrade`) or a read-only dry run (`--check` / `--upgrade --check`) over every config folder that already carries Loop hooks, skipping folders without Loop hooks untouched, never rewriting `mcpServers` or rule files, and printing plain CLI release `cliVersion`, `loopVersion`, and per-folder `{agent, path, had, added, skipped, reason?, error?}`. `impeccable loop update` reruns the same upgrade-only pass after updating Loop. Re-recorded from the binary and reviewed by hand: `loop-help` and `loop-unknown-verb` (gaining the `impeccable loop connect --upgrade|--check` usage line; nothing else moves), plus three new cases: `loop-connect-upgrade-bad-args-json` (all platforms; pins `{ok: false, cliVersion, error}` on invalid flag combinations), `loop-connect-check-json` (macOS; pins read-only `--check` reporting `had`/`added`/`skipped` while leaving both settings files untouched), and `loop-connect-upgrade-json` (macOS; pins `--upgrade` reporting `had`/`added`/`skipped` with `.claude/settings.json` upgraded and `.claude-other/settings.json` untouched).
+
+## Recorded 2026-12-09: Loop's line tells the agent to keep `designer --wait` running beside its dev server (REN-2916)
+
+Paul's 9 Dec redirect: nothing starts an agent on the person's computer. The agent that starts a dev server connects itself as Live's designer by keeping a background `impeccable designer --wait` running. The loop switch's sentence now reads: "In Claude Code or Antigravity, when you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again." `switches-catalog` was re-recorded from the binary and read by hand. Only that sentence moved.
+
+Then, on Paul's decision (Loop answer 01a2593c-b5bc-701e-a214-8b9b657009c6) that Keep works only where the background wait wakes the agent, the sentence names its harnesses: "In Claude Code or Antigravity, when you start a dev server …". `switches-catalog` was re-recorded.
+
+## Recorded 2026-12-09: neutral `LOOP_ROUND` wording for capability-gated late pictures (REN-3105)
+
+`loop.post` now gates post-first late pictures on `_meta.latePictures: true` from the server's `tools/list`, switching `round`'s description between shoot-first and post-first. `context`'s `LOOP_ROUND` part is neutral across both flows: "Write the payload first, then follow the round field of loop.post in place of serve-question --start." `context-plan-pro` and `context-plan-team` were re-recorded from the binary (`node tests/oracle/record.mjs --bin=<absolute path to target/release/impeccable> context-plan`) and read by hand. Only that sentence moved. The negative cases, `context-plan-free` and `context-plan-sign-in-closed`, are unchanged: they print no `PLAN:` and no `LOOP_ROUND`.
+
+## Recorded 2026-12-09: `context` emits `FOUNDATIONS_CONNECT` for paid accounts in plain folders
+
+When a signed-in Pro or Team account runs `context` inside a folder without a GitHub repository, `context` emits `FOUNDATIONS_CONNECT: <app-home>/-/connect` right after `PLAN` so the world-builder guidance points at the account's own app origin (production or staging) with the one step to connect Foundations. `context-plan-pro` and `context-plan-team` both stage a signed-in paid account in a plain temporary folder, so both goldens were re-recorded from the binary and reviewed line by line: only the `FOUNDATIONS_CONNECT: https://app.impeccable.style/app/-/connect` paragraph was added between `PLAN` and `LOOP_ROUND`. `context-plan-free`, `context-plan-signed-out`, and all other `context-*` cases did not move (99 pass, 0 fail).
+
+## Recorded 2026-12-09: Cursor renamed to Grok Build (`.grok` to Grok Build TUI)
+
+Per Paul (Loop answer `01a259a1-5c32-7b0d-b099-79f73ec13238`), customer-facing mentions of Cursor now read Grok Build, and the `.grok` terminal companion reads Grok Build TUI (all `.cursor/` and `.grok/` detection, paths, CLI flags, and internal ids stay unchanged). Re-recorded from the binary and reviewed by hand: `harnesses-catalog` (`cursor.label` → `Grok Build`, `grok.label` → `Grok Build TUI`), `doctor-cursor-gate-json`, `doctor-cursor-gate-fix`, `live-generate-local-verdicts`, and `live-poll-help`. Nothing else moved.
+
+## Recorded 2026-12-10: `loop connect --upgrade` wires Claude Code's user-level `SessionStart` hook
+
+Because Claude Code is now strictly hook-only for How we build and Loop lines, `spec(io, &target, helper)` includes the standalone `SessionStart` hook (`IMPECCABLE_HOOK_HARNESS=claude '<launcher>' hook`, timeout 5) in `settings.json` alongside Loop's hooks and `#2010`'s `PostToolUse` (`Bash`) `designer-hook`. `loop-connect-upgrade-json` was re-recorded from the binary and reviewed line by line: stdout, stderr, exit code, and `.oracle-home/.claude-other/settings.json` are byte-identical, and `.oracle-home/.claude/settings.json` adds only those two entries.
+
+## Recorded 2026-12-10: `hover-layout-shift` browser-engine detector rule
+
+Adds the URL-only browser rule `hover-layout-shift` (63rd rule, category `quality`, scope `layout`), which forces `:hover` and `:focus` via CDP and flags controls whose box, siblings, or ancestors shift on hover/focus (while staying quiet on `transform`, color, shadow, and outline changes, and never running in static HTML or edit-hook scans). Re-recorded from the binary and reviewed line by line: `detect-list-rules`, `detect-list-rules-json`, and `detect-list-rules-quiet` (adding only the `hover-layout-shift` entry and bumping the rule count from 62 to 63), plus new static regression case `detect-hover-layout-shift-static` confirming static `detect` on `tests/fixtures/hover-layout-shift/states.html` emits no `hover-layout-shift` finding.
+
+## Recorded 2026-12-13: `live-poll --data-file` for safe Windows Apply payloads (#1841)
+
+Added `--data-file <path>` to `impeccable live-poll --reply` so structured JSON Apply replies never need shell-quoted double quotes under `impeccable.cmd` on Windows. Re-recorded `live-poll-help` and the four `live-poll-reply-*` usage-error goldens (plus the six `context-*` goldens including `context-command-overdrive` updated for literal quoting / `--prompt-file`) from the binary and verified by hand that only the new `--data-file` option and quoting changes moved.
+
+## Recorded 2026-12-13: stop silent `telemetry: true` write; ask once at World Builder (#2003)
+
+Removed `TELEMETRY_NOTICE`'s silent `"telemetry": true` auto-write in `impeccable context` and moved the one-time usage-data question to World Builder's first `concept-seed` roll (with zero telemetry sent until the person explicitly answers yes, while keeping catalog worlds and update checks available on opt-out). Re-recorded `cli-help`, `context-telemetry-notice`, and `seed-usage-question-unanswered` from the binary and reviewed each by hand.
+
+## Recorded 2026-12-13: remove `AUTONOMY_DIRECTIVE_CHECK` and `SUBAGENT_AUTHORIZATION` from `context` (#1836)
+
+Removed `AUTONOMY_DIRECTIVE_CHECK` and `SUBAGENT_AUTHORIZATION` completely from `crates/context/src/context_cli.rs` so `impeccable context` never emits harness-override or subagent-authorization instructions (product-interview and sub-agent flows live in the skill reference files and honor harness behavior directly). Re-recorded the 89 affected `context-*` goldens from the binary and verified programmatically and by hand that only those two directive blocks were removed; exit codes, stderr, files, and all other stdout lines are unchanged.
+
+## Recorded 2026-12-13: `world` existing-design notice adds unattended backup guidance
+
+When `impeccable world <id>` finds an existing `DESIGN.md`, its non-destructive stdout message now appends unattended replacement guidance (`If running unattended with no question tool to confirm replacing <file>, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.`). Re-recorded `world-refuses-docs-design` from the binary and reviewed line by line (`<IMPECCABLE>` normalization matches `next_step::command`); stderr, exit code, and `docs/DESIGN.md` are unchanged.
+
+## Recorded 2026-12-14: `loop listen` adds `--wait-one`, `--item`, `--session`, and `--timeout` (#2161)
+
+Added four new oracle cases (`loop-listen-help`, `loop-listen-once-wait-one`, `loop-listen-bad-timeout`, `loop-listen-bad-item`) in `tests/oracle/cases/loop-listen.mjs` pinning the `impeccable loop listen` usage output and flag validation for `--item`, `--session`, `--wait-one`, and `--timeout` with no network. Recorded from the binary and reviewed by hand; no existing goldens changed.
+
+## Recorded 2026-12-14: opencode joins offered Loop harnesses; blocking-only MCP clients re-gated
+
+opencode's `plugin/impeccable-loop.ts` (`client.session.promptAsync` on `session.idle`) passed live non-blocking wake verification, so `opencode` is now in `FULL_LIFECYCLE` alongside Claude Code, Codex, Antigravity, and Grok Build, and `impeccable mcp` re-gates Loop tools to harnesses with proven non-blocking wake (or explicit `IMPECCABLE_LOOP_WAKE=1` alongside `impeccable loop listen`). Re-recorded `harnesses-catalog` from the binary and reviewed by hand: only `opencode.loop.offered` changed from `false` to `true`; nothing else moved.
+
+## Recorded 2026-12-14: `loop listen` adds `--wake-codex` and `--codex-thread`
+
+Added `--wake-codex` and `--codex-thread <id>` to `impeccable loop listen` so remote or off-Mac Codex CLI sessions can be woken non-blocking via `codex queue --thread <id> --message ...`. Re-recorded `loop-listen-help` (adds the two options to usage output) and added two new oracle cases (`loop-listen-wake-codex-missing-thread`, `loop-listen-bad-codex-thread`); all goldens were reviewed by hand and no other goldens changed.
+
+## Recorded 2026-12-11: per-harness Loop lines keep `designer --wait` in Claude Code and Antigravity only
+
+`agent_block` now supports per-harness switch lines (`HARNESS_LINES`), so the background `npx impeccable designer --wait` sentence is emitted only for Claude Code (its session hook) and Antigravity (`~/.gemini/GEMINI.md`), while Codex, opencode, Grok Build, and the base `CATALOG` entry carry the plain Loop line. The earlier shared `"In Claude Code or Antigravity, ..."` wording moves to `ALIASES` so existing blocks are rewritten per harness on connect/refresh and removed cleanly on disconnect. `switches-catalog` was re-recorded from the binary and reviewed by hand; only the `"loop"` switch's `"line"` moved back to the base Loop sentence.
+
+## Recorded 2026-12-15: `detect --element` single-element measurement
+
+Added `impeccable detect --element <selector>` to measure one rendered element's target size (root box and visible interactive children), WCAG 2.1 text contrast runs (with ancestor opacity group compositing), and `:focus-visible` / `:focus` indicator changes via CDP `CSS.forcePseudoState` in one command (for URL / local HTML file targets or `--cdp`). Re-recorded `detect-help` (gains the `--element` option and example line only) and added four flag-surface oracle cases (`detect-element-missing-value`, `detect-element-no-target`, `detect-element-conflict`, `detect-element-fix-conflict`); every golden was reviewed by hand and no other goldens changed.
+
+## Recorded 2026-12-15: `DESIGN.md` sidecar content fingerprints and `design-sidecar stamp` (#846)
+
+Sidecar freshness now checks a recorded SHA-256 content fingerprint (`designMdFingerprint`, `lf-v1` CRLF-to-LF normalization) in `.impeccable/design.json` stamped by `impeccable design-sidecar stamp [--target <path>]`, falling back to legacy mtime comparison in both boot and doctor when no supported fingerprint is present so existing unstamped projects stay quiet and doctor and boot agree. Added 8 new oracle cases (`design-sidecar-help`, `design-sidecar-no-source`, `design-sidecar-missing-target`, `design-sidecar-stamp`, `design-sidecar-target-short-workspace`, `design-sidecar-target-unknown`, `design-sidecar-checkout`, `design-sidecar-source-edited`) recorded from the binary and reviewed by hand. Re-recorded `hook-design-system-skips-non-ui` from the binary and reviewed by hand: only the stale sidecar notice sentence on step 3 moved from `DESIGN.md is newer than .impeccable/design.json.` to `The design-system sidecar may be out of date with DESIGN.md.`; no other existing golden changed.
+
+## Recorded 2026-12-01: detect --gitlab writes a GitLab Code Quality report
+
+`impeccable detect --gitlab` prints one GitLab Code Quality report on stdout (`docs/CLI-CONTRACT.md`): a JSON array, one object per finding. `description` is `<antipattern>: <description> (<snippet>)`, `check_name` is the antipattern id, `severity` is `major` for a primary finding (`info` for an advisory; a catalog severity of `warning` would be `minor`), `location.path` is relative to `CI_PROJECT_DIR` when set, else cwd, and `location.lines.begin` is the line or `1`. `fingerprint` is the first 32 hex characters of SHA-256 over the length-prefixed rule, that path and the whitespace-collapsed snippet, the same identity design health uses, so a moved line is not a new finding. A clean scan writes `[]`, which is what lets a merge request resolve findings that were fixed; a scan that did not run and found nothing writes nothing, as `--json` does (#1713), so it cannot resolve them. `--json`, `--github`, `--sarif` and `--list-rules` with it are exit 1. `--help` still wins. Exit codes match a normal scan. `detect-help` gains the flag, an Output streams line, and one example. New cases: `detect-gitlab` (a rounded side-tab card), `detect-gitlab-clean` (a CSS file with no findings, stdout `[]`), `detect-gitlab-json` (the conflict). Recorded from the binary and reviewed by hand; no golden other than `detect-help` moved.
+
+## Recorded 2026-12-16: direction rounds name the sketch when there is no picture tool
+
+A direction round with no image generation (no OPENAI_API_KEY and no built-in image tool, as in Claude Code) printed a comps line that spoke only to image generation, and new-work-world.md called a page of palette chips and facts complete, while new-work.md and the serve-question schema already said image-less rounds use HTML sketches. Agents reached sketches only by finding those other lines. The PRESENTATION block's direction comps line now goes on: without image generation, every card but the declined challengers, canon included, carries an HTML sketch of the requested surface as the person's real page, in that card's own palette, type and material, written after serving in the same reading order. The sketch shape is one shared string now, filled into every comps line, so the four lines that name it cannot drift. new-work-world.md and the contract say the same. Re-recorded from the binary and reviewed by hand, 13 goldens, each gaining that one sentence and nothing else: seed-degraded-safer, seed-direction-env-key, seed-direction-local-reroll, -reroll-bolder, -reroll-safer, -unscoped, seed-direction-replace-world, seed-direction-settled-reroll-bolder, seed-mode-rules-persuade, -experience, seed-presentation-openai-key, plus seed-direction-local and seed-roll-record-worlds, which sat behind earlier entries here and now match the binary again (they also pick up the earlier ask-first line). Code-led, surface and single-card degraded rounds are unchanged.
+## Recorded 2026-12-19: `polishAlign` defaults on for web projects
+
+`polish_align_enabled` now defaults to `true` on web projects. Native `ios`/`android`/`adaptive` projects stay silent, and `"polishAlign": false` (in `.impeccable/config.json`, `config.local.json` or `~/.impeccable/config.json`) or `IMPECCABLE_POLISH_ALIGN=0` turns it off. `polishAlign` joins `KNOWN_CONFIG_KEYS`, so setting it never raises `config-unknown-keys`. Re-recorded from the binary and checked decoded: 88 web `context-*` goldens gain only `\n\n---\n\nINSTRUMENTS: measure align available; polish runs it.`, and 7 `doctor-*` goldens gain only `` `polishAlign`, `` in the recognized key list. The native cases, `context-polish-align-off`, `context-polish-align-on` and the accepted-delta cases are unchanged.
+
+## Recorded 2026-12-21: `--version` prints one line on every path
+
+`npx impeccable --version` printed the npm version, the binary run inside a project printed the installed skill's version, and anywhere else it printed `<engine>+engine`, so one install answered three ways. Every path now prints `impeccable <release> (engine <engine>)`: the shim from its own `package.json` and the engine it pins, the binary from the shim's `IMPECCABLE_CLI_VERSION`, else the installed skill, and its own engine version. With no release to name the binary prints `impeccable (engine <engine>)`. The `cli-version` case keeps its 9.9.9 fixture skill and masks the engine version (`(engine <ENGINE>)`), so the golden still does not move with a release. Re-recorded from the binary and reviewed by hand: `9.9.9` became `impeccable 9.9.9 (engine <ENGINE>)`, nothing else.
+
+## Recorded 2026-12-21: the static cascade sorts by cascade layer
+
+The static HTML engine read the rules inside `@layer` as if the block were not there and decided by specificity and file order alone, so it could take a value from a rule that loses in the browser: an id in `@layer base` beat an unlayered class, and a base rule beat a Tailwind utility. Text painted pale was passed, and text painted dark was reported. Each rule now carries the rank of its layer, compared after the `style` attribute and before specificity, and reversed for `!important`. New cases, recorded from the binary and read by hand: `detect-fixture-json-low-contrast-cascade-layers-html` and `detect-fixture-text-low-contrast-cascade-layers-html`, five `low-contrast` findings (#c4c4c4, #c8c8c8, #cecece, #d0d0d0, #cccccc) and five passes, which the URL scan reports identically. Main reports the five passes and none of the five failures. `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-no-advisory-json` and `detect-no-advisory-text` pick up the same five findings from the new fixture. They already carry accepted deltas and were not re-recorded. No other fixture's findings change.
+
+## Recorded 2026-12-21: the static scan reads stylesheets in document order
+
+The static HTML engine read every `<style>` element first and every local `<link rel=stylesheet>` after, whatever order the document gave them, so a `<style>` after a `<link>` lost the ties it wins in the browser: text the page's own `<style>` paints pale over a linked sheet was passed, and a pale color it overrides was reported. `collect_static_css_text` now takes both in document order. New cases, recorded from the binary and read by hand: `detect-fixture-json-low-contrast-sheet-order-html` and `detect-fixture-text-low-contrast-sheet-order-html`, four `low-contrast` findings (#c4c4c4, #c8c8c8, #cecece, #d0d0d0) and four passes, which the URL scan reports identically, and `detect-fixture-json-low-contrast-sheet-order-css` and `detect-fixture-text-low-contrast-sheet-order-css`, the linked sheet on its own, with no findings. Main reports the four passes and none of the four failures. `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-no-advisory-json` and `detect-no-advisory-text` pick up the same four findings from the new fixture, and the regex-only note of the text sweeps (`detect-scope-layout-text` too) counts one more file, the new sheet. They already carry accepted deltas and were not re-recorded. No other fixture's findings change, including `linked-stylesheet.html` and `sampled-image-contrast.html`, which also link a sheet before their `<style>`.
+
+## Recorded 2026-12-22: signed-out `status` exits 4 with and without `--json`
+
+`whoami`, `world`, `taste`, `loop listen` and journeys exit 4 when they need a sign-in, while plain `status` signed out exited 0 and `status --json` exited 4 with nothing on stdout. Plain `status` now exits 4 too, with the same one line on stderr, and `--json` prints `{"signedIn":false}`. Re-recorded `status-signed-out-offered`, `status-signed-out-closed` (exit code only) and `status-signed-out-json` (stdout only).

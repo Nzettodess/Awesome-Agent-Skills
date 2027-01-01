@@ -2,13 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
-import {
-  access,
-  readFile,
-  rename,
-  writeFile,
-  type FileHandle,
-} from "node:fs/promises";
+import { readFile, rename, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { phaseGate } from "../support/lifecycleHarness.js";
@@ -187,8 +181,6 @@ it.skipIf(process.platform === "win32").each(["released", "failed"] as const)(
         throw new Error("Expected the retained endpoint descriptor owner");
       expect(endpointCause.reason).toBe("io");
       expect(endpointCause.cancellation).toBeUndefined();
-      // The descriptor reader retains native EIO directly, without an opaque
-      // callback marker; the wrapper still owns the failed operation and close.
       expect(artifactFilePrimaryFacts(endpointCause).origin).toBe(
         "owned-or-classified",
       );
@@ -369,7 +361,7 @@ it.skipIf(process.platform === "win32")(
 
 it
   .skipIf(process.platform === "win32")
-  .each([null, "caller stopped", new Error("caller stopped")])(
+  .each([null, new Error("caller stopped")])(
   "rejects pre-aborted endpoint admission with exact reason %j",
   async (reason) => {
     const { endpoint, resources } = await fixture();

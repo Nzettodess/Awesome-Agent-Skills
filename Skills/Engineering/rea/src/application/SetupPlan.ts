@@ -5,7 +5,7 @@ import type { LinuxPackageFamily } from "./HopperReleaseFeed.js";
 import {
   hopperSetupSupport,
   linuxHopperInstallDisclosure,
-  type LinuxDistribution,
+  type HopperSetupSupport,
 } from "./LinuxHopper.js";
 import { macHopperInstallDisclosure } from "./MacHopper.js";
 import { macHopperUserApplicationPath } from "../hopperPaths/MacHopperPaths.js";
@@ -23,37 +23,24 @@ import {
   registrationPersistenceDetail,
   type SetupClient,
 } from "./SupportedClients.js";
-import { redirectedWriteBlocker } from "./MsixPackageStorage.js";
+import { redirectedWriteBlocker } from "../filesystem/MsixPackageStorage.js";
 import type { DoctorReport } from "./Doctor.js";
 import { compareUnicodeCodePoints } from "../domain/unicodeCodePointOrder.js";
+import { connectableClientIds, humanList } from "./SetupNextStep.js";
 import { registrationEnvironmentProposal } from "./UserConfigurationLocation.js";
 
-/**
- * Whether automated Hopper installation can run on this host, and why not.
- * `unknown`: the host meets REA's own prerequisites, but the selected release
- * declares its minimum macOS version only in metadata the installer reads
- * after approval, so planning cannot claim the release supports this host.
- */
-export type HopperInstallEligibility =
-  | { readonly supported: true }
-  | { readonly supported: "unknown" }
-  | { readonly supported: false; readonly remediation: string };
-
-/** Read-only setup facts shared by client selection and preflight. */
 export interface SetupDiscovery {
   readonly initialDoctor: Awaited<ReturnType<SetupHost["doctor"]>>;
   readonly installHopper: boolean;
-  readonly hopperInstall: HopperInstallEligibility;
+  readonly hopperInstall: HopperSetupSupport;
   readonly clients: readonly SetupClient[];
   readonly detectedClientIds: readonly string[];
   readonly defaultClientIds: readonly string[];
-  /** The interactive picker's starting choice. */
   readonly pickerClientIds: readonly string[];
   readonly clientStates: readonly SetupClientState[];
   readonly linuxPackageFamily?: LinuxPackageFamily;
 }
 
-/** Discover supported clients and current registrations without mutation. */
 export const discoverSetupState = async (input: {
   readonly host: SetupHost;
   readonly providerConfigured: boolean;
@@ -68,15 +55,16 @@ export const discoverSetupState = async (input: {
     initialDoctor.checks.some(
       ({ name, ok, detail }) =>
         !ok &&
-        (name === "hopper-demo-runtime" ||
+        (name === "hopper-shared-libraries" ||
+          name === "hopper-demo-runtime" ||
           (name === "hopper-version" && detail === "/opt/hopper/bin/Hopper")),
     );
   const linuxDistribution =
     input.host.platform === "linux"
       ? await input.host.linuxDistribution()
       : undefined;
-  const hopperInstall = hopperInstallEligibility(
-    input.host.platform,
+  const hopperInstall = hopperSetupSupport(
+    input.host,
     input.host.platform === "darwin"
       ? await input.host.macosVersion()
       : undefined,
@@ -87,10 +75,8 @@ export const discoverSetupState = async (input: {
     (hopperInstall.supported !== false &&
       input.proposeHopper &&
       (!input.providerConfigured || linuxHopperRepairNeeded));
-  const [clients, detectedClients] = await Promise.all([
-    input.host.supportedClients(),
-    input.host.detectedClients(),
-  ]);
+  const clients = await input.host.supportedClients();
+  const detectedClients = await input.host.detectedClients(clients);
   const detectedIds = new Set(detectedClients.map(({ name }) => name));
   const registrations = initialDoctor.identity?.registrations ?? [];
   const registrationByClient = new Map(
@@ -120,11 +106,18 @@ export const discoverSetupState = async (input: {
                 : detectedIds.has(client.name)
                   ? "needs_configuration"
                   : "missing";
+    const detected = detectedIds.has(client.name);
+    const remediation =
+      client.configPathError ??
+      (status === "invalid" || status === "foreign" || status === "unknown"
+        ? registration?.remediation
+        : undefined);
     return {
       client,
-      detected: detectedIds.has(client.name),
+      detected,
       configured,
       status,
+      ...(detected && remediation ? { remediation } : {}),
     };
   });
   const defaultClientIds = registrations
@@ -151,16 +144,28 @@ export const discoverSetupState = async (input: {
   };
 };
 
-/** Preflight exactly the selected clients and produce their concrete actions. */
+const blockedSetupPlan = (
+  selectedClients: readonly SetupClient[],
+  blocker: string,
+  blockedClientIds: readonly string[] = [],
+) => ({
+  plannedActions: [],
+  selectedClients,
+  clientsToConfigure: [],
+  skillClientsToInstall: [],
+  blocker,
+  blockedClientIds,
+});
+
 export const planSetupActions = async (input: {
+  readonly dshToolLoading?: SetupClient["dshToolLoading"];
   readonly discovery: SetupDiscovery;
   readonly host: SetupHost;
   readonly providerEnvironment: SetupProviderEnvironment;
   readonly command: readonly string[];
   readonly clientIds: readonly string[];
   readonly skillClientIds: readonly string[];
-  readonly installSkill: boolean;
-  /** Settings added to one client's registration only, by client id. */
+  readonly skillMode: "offer" | "check" | "skip";
   readonly clientEnvironments?:
     | Readonly<Record<string, SetupProviderEnvironment>>
     | undefined;
@@ -168,70 +173,61 @@ export const planSetupActions = async (input: {
   readonly plannedActions: readonly SetupAction[];
   readonly selectedClients: readonly SetupClient[];
   readonly clientsToConfigure: readonly SetupClient[];
+  readonly skillClientsToInstall: readonly string[];
   readonly blocker?: string;
+  readonly blockedClientIds?: readonly string[];
 }> => {
   const byId = new Map(
     input.discovery.clients.map((client) => [client.name, client]),
   );
   const unknownClient = input.clientIds.find((id) => !byId.has(id));
   if (unknownClient !== undefined) {
-    return {
-      plannedActions: [],
-      selectedClients: [],
-      clientsToConfigure: [],
-      blocker: `Unsupported setup client: ${unknownClient}.`,
-    };
+    return blockedSetupPlan([], `Unsupported setup client: ${unknownClient}.`);
   }
   const selectedClients = input.clientIds.flatMap((id) => {
     const client = byId.get(id);
-    return client === undefined ? [] : [client];
+    if (client === undefined) return [];
+    return id === "dsh" && input.dshToolLoading !== undefined
+      ? [{ ...client, dshToolLoading: input.dshToolLoading }]
+      : [client];
   });
   const hopperCache = input.host.linuxHopperReleaseCache;
   if (input.discovery.installHopper && hopperCache?.ok === false)
-    return {
-      plannedActions: [],
-      selectedClients,
-      clientsToConfigure: [],
-      blocker: hopperCache.error.message,
-    };
+    return blockedSetupPlan(selectedClients, hopperCache.error.message);
   if (
     selectedClients.length > 0 &&
     input.host.registrationCommandBlocker !== undefined
   )
-    return {
-      plannedActions: [],
+    return blockedSetupPlan(
       selectedClients,
-      clientsToConfigure: [],
-      blocker: input.host.registrationCommandBlocker,
-    };
-  // Selecting both Windsurf and Devin grants one write to the Cortex row.
-  const registrationOwners = new Set<string>();
-  const writeClients = selectedClients.filter((client) => {
-    const owner = client.registrationOwner ?? client.name;
-    if (registrationOwners.has(owner)) return false;
-    registrationOwners.add(owner);
-    return true;
-  });
-  const inspections = await inspectSelectedClients(input, writeClients);
+      input.host.registrationCommandBlocker,
+    );
+  const inspections = await inspectSelectedClients(input, selectedClients);
   if ("blocker" in inspections)
-    return {
-      plannedActions: [],
+    return blockedSetupPlan(
       selectedClients,
-      clientsToConfigure: [],
-      blocker: inspections.blocker,
-    };
-  let skillDestinations: readonly SkillDestination[] = [];
+      inspections.blocker,
+      inspections.clientIds,
+    );
+  const skillDestinations: SkillDestination[] = [];
   try {
-    if (input.installSkill)
-      skillDestinations = input.host.skillDestinations(input.skillClientIds);
+    if (input.skillMode !== "skip") {
+      const destinations = input.host.skillDestinations(input.skillClientIds);
+      for (const destination of destinations) {
+        const clients =
+          destinations.length === 1
+            ? input.skillClientIds
+            : [destination.client];
+        if (
+          input.skillMode === "offer" ||
+          (await input.host.skillNeedsInstall(clients))
+        )
+          skillDestinations.push(destination);
+      }
+    }
   } catch (cause: unknown) {
     if (!(cause instanceof SetupSkillInstallError)) throw cause;
-    return {
-      plannedActions: [],
-      selectedClients,
-      clientsToConfigure: [],
-      blocker: cause.remediation,
-    };
+    return blockedSetupPlan(selectedClients, cause.remediation);
   }
   const clientPlans = plannedClientWrites(
     inspections,
@@ -244,8 +240,7 @@ export const planSetupActions = async (input: {
       ? { hopperCacheDirectory: hopperCache.value }
       : {}),
     installHopper: input.discovery.installHopper,
-    installSkill: input.installSkill,
-    skillClientIds: input.skillClientIds,
+    installSkill: skillDestinations.length > 0,
     skillDestinations,
     clients: clientPlans,
     providerEnvironment: input.providerEnvironment,
@@ -270,8 +265,38 @@ export const planSetupActions = async (input: {
     plannedActions,
     selectedClients,
     clientsToConfigure: clientPlans.map(({ client }) => client),
+    skillClientsToInstall: skillDestinations.map(({ client }) => client),
     ...(blocker === undefined ? {} : { blocker }),
   };
+};
+
+export const plannableClientIds = async (
+  host: SetupHost,
+  discovery: SetupDiscovery,
+  providerEnvironment: SetupProviderEnvironment,
+): Promise<readonly string[]> => {
+  const candidates = new Set(discovery.pickerClientIds);
+  const inspections = await Promise.all(
+    discovery.clients
+      .filter(({ name }) => candidates.has(name))
+      .map(async (client) => ({
+        client,
+        inspection: await host.inspectClientConfiguration(
+          client,
+          providerEnvironment,
+          host.registrationCommand,
+        ),
+      })),
+  );
+  return inspections
+    .filter(({ inspection }) => inspection.status !== "invalid")
+    .map(({ client }) => client.name);
+};
+
+const sentence = (text: string): string => {
+  const trimmed = text.trimEnd();
+  if (trimmed.includes("\n")) return `${trimmed}\n`;
+  return /[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
 };
 
 type ClientInspections = readonly {
@@ -279,32 +304,52 @@ type ClientInspections = readonly {
   readonly inspection: ClientConfigurationInspection;
 }[];
 
-/** Inspect each selected client's registration; the first invalid one blocks the plan. */
 const inspectSelectedClients = async (
   input: Parameters<typeof planSetupActions>[0],
   selectedClients: readonly SetupClient[],
-): Promise<ClientInspections | { readonly blocker: string }> => {
+): Promise<
+  | ClientInspections
+  | { readonly blocker: string; readonly clientIds: readonly string[] }
+> => {
+  const byOwner = new Map<string, readonly SetupClient[]>();
+  for (const client of selectedClients) {
+    const owner = client.registrationOwner ?? client.name;
+    byOwner.set(owner, [...(byOwner.get(owner) ?? []), client]);
+  }
+  const writeClients = [...byOwner.values()].flatMap((sharing) =>
+    sharing.slice(0, 1).map((client) => ({ client, sharing })),
+  );
   const inspections = await Promise.all(
-    selectedClients.map(async (client) => ({
+    writeClients.map(async ({ client, sharing }) => ({
       client,
+      sharing,
       inspection: await input.host.inspectClientConfiguration(
         client,
-        clientEnvironment(input, client.name),
+        clientEnvironment(input, client),
         input.command,
       ),
     })),
   );
-  const invalid = inspections.find(
-    ({ inspection }) => inspection.status === "invalid",
+  const invalid = inspections.flatMap(({ sharing, inspection }) =>
+    inspection.status === "invalid"
+      ? [{ sharing, remediation: inspection.remediation }]
+      : [],
   );
-  return invalid?.inspection.status === "invalid"
-    ? {
-        blocker: `${invalid.client.displayName ?? invalid.client.name}: ${invalid.inspection.remediation}`,
-      }
-    : inspections;
+  return invalid.length === 0
+    ? inspections
+    : {
+        blocker: invalid
+          .map(
+            ({ sharing, remediation }) =>
+              `${humanList(sharing.map(({ displayName, name }) => displayName ?? name))}: ${sentence(remediation)}`,
+          )
+          .join(" "),
+        clientIds: invalid.flatMap(({ sharing }) =>
+          sharing.map(({ name }) => name),
+        ),
+      };
 };
 
-/** A client's registration settings: the shared ones, then its own. */
 export const clientEnvironment = (
   input: {
     readonly providerEnvironment: SetupProviderEnvironment;
@@ -312,13 +357,15 @@ export const clientEnvironment = (
       | Readonly<Record<string, SetupProviderEnvironment>>
       | undefined;
   },
-  client: string,
+  client: SetupClient,
 ): SetupProviderEnvironment => ({
   ...input.providerEnvironment,
-  ...input.clientEnvironments?.[client],
+  ...input.clientEnvironments?.[client.name],
+  ...(client.dshToolLoading === "on-demand"
+    ? { REA_MCP_TOOL_CATALOG_PROFILE: "full" }
+    : {}),
 });
 
-/** Selected clients whose registration setup writes, with the disclosed operation. */
 const plannedClientWrites = (
   inspections: ClientInspections,
   installHopper: boolean,
@@ -344,14 +391,12 @@ const plannedClientWrites = (
       : [],
   );
 
-/** Describe every selected setup mutation before user approval. */
 const setupPlan = (input: {
   readonly platform: NodeJS.Platform;
   readonly homeDirectory: string;
   readonly hopperCacheDirectory?: string;
   readonly installHopper: boolean;
   readonly installSkill: boolean;
-  readonly skillClientIds: readonly string[];
   readonly skillDestinations: readonly SkillDestination[];
   readonly clients: readonly {
     readonly client: SetupClient;
@@ -396,6 +441,8 @@ const setupPlan = (input: {
     .filter(({ client }) => client.format !== "unsupported")
     .map(({ client, operation, backupPath }): SetupAction => {
       const prerequisite = quitBeforeSetupPrerequisite(client);
+      const environment = clientEnvironment(input, client);
+      const toolFamilies = environment.REA_MCP_TOOL_FAMILIES;
       return {
         id: `configure_client:${client.name}`,
         kind: "configure_client",
@@ -404,9 +451,10 @@ const setupPlan = (input: {
         detail: clientConfigurationDetail(
           client,
           input.command,
-          clientEnvironment(input, client.name),
+          environment,
           input.installHopper,
         ),
+        ...(toolFamilies === undefined ? {} : { toolFamilies }),
         external: false,
         operation,
         ...(backupPath === undefined ? {} : { backupPath }),
@@ -444,31 +492,12 @@ const linuxDisclosure = (family: LinuxPackageFamily) => {
   };
 };
 
-/** Refuse a selected Hopper installation this host cannot run, before mutation. */
 export const hopperInstallRefusal = (
   discovery: Pick<SetupDiscovery, "installHopper" | "hopperInstall">,
 ): string | undefined =>
   discovery.installHopper && discovery.hopperInstall.supported === false
     ? discovery.hopperInstall.remediation
     : undefined;
-
-/**
- * The setup-planning view of the shared Hopper install decision. Discovery
- * already read the platform facts; this collapses the macOS release-minimum
- * check into the `unknown` state setup planning carries.
- */
-const hopperInstallEligibility = (
-  platform: NodeJS.Platform,
-  macosVersion: string | undefined,
-  linuxDistribution: LinuxDistribution | undefined,
-): HopperInstallEligibility => {
-  const support = hopperSetupSupport(platform, macosVersion, linuxDistribution);
-  return support.supported === "unknown"
-    ? { supported: "unknown" }
-    : support.supported === true
-      ? { supported: true }
-      : { supported: false, remediation: support.remediation };
-};
 
 const clientConfigurationDetail = (
   client: SetupClient,
@@ -494,32 +523,23 @@ const clientConfigurationDetail = (
       ? " If this plan installs Hopper, REA will add HOPPER_LAUNCHER_PATH using the launcher path reported by that installation."
       : " The HOPPER_LAUNCHER_PATH value shown above is the current fallback; if this plan installs Hopper, REA will replace it with the launcher path reported by that installation."
     : "";
+  const loading =
+    client.dshToolLoading === "on-demand"
+      ? " Set DSH toolLoading to on-demand. REA will offer the full catalog for the selected tool families. DSH will load each definition when needed and reuse it in this chat. Restart DSH and start a new chat after setup."
+      : client.dshToolLoading === "eager"
+        ? " Set DSH toolLoading to eager. DSH will load the selected tool definitions up front. Restart DSH and start a new chat after setup."
+        : "";
   const persistence = registrationPersistenceDetail(client);
   const privateProfile =
     client.privateProfile === undefined
       ? ""
       : ` The profile is private: REA sets its folder ${dirname(client.configPath)} to mode 0700 and the file to 0600.`;
-  return `Add the REA MCP registration for ${client.displayName ?? client.name}; preserve unrelated configuration. The backup path reflects the configuration inspected for this plan; if that file changes before execution, setup will select a recovery path for its current contents. Command: ${command.map((part) => JSON.stringify(part)).join(" ")}.${environmentDetail}${locatorDetail}${hopperDetail}${privateProfile}${persistence === undefined ? "" : ` ${persistence}`}`;
+  return `Add the REA MCP registration for ${client.displayName ?? client.name}; preserve unrelated configuration. The backup path reflects the configuration inspected for this plan; if that file changes before execution, setup will select a recovery path for its current contents. Command: ${command.map((part) => JSON.stringify(part)).join(" ")}.${loading}${environmentDetail}${locatorDetail}${hopperDetail}${privateProfile}${persistence === undefined ? "" : ` ${persistence}`}`;
 };
 
-/**
- * The interactive picker starts from prior REA registrations plus agents
- * detected here that REA can connect; the reviewed plan still needs approval.
- */
 const pickerClientIds = (
   defaultClientIds: readonly string[],
   clientStates: readonly SetupClientState[],
 ): readonly string[] => [
-  ...new Set([
-    ...defaultClientIds,
-    ...clientStates
-      .filter(
-        ({ client, detected, status }) =>
-          detected &&
-          status === "needs_configuration" &&
-          client.format !== "unsupported" &&
-          client.configPathError === undefined,
-      )
-      .map(({ client }) => client.name),
-  ]),
+  ...new Set([...defaultClientIds, ...connectableClientIds(clientStates)]),
 ];

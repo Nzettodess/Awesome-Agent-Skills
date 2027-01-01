@@ -4,32 +4,27 @@ import { parseLimitConstraint } from "../../domain/parseFailureAnalysisError.js"
 import {
   artifactFileCeilingConstraint,
   artifactReadBudgetConstraint,
-  projectStableArtifactFailure,
-  closeArtifactResources,
+  closeArtifactScope,
   withStableArtifactHandle,
-  artifactFilePrimaryFacts,
   assertArtifactReadActive,
   ArtifactResourceScope,
 } from "../../resources/index.js";
 import type { BinaryHardeningPort } from "../../ports/binaryDiagnostics/BinaryHardeningPort.js";
 import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
 import type { AnalysisError } from "../../domain/analysisErrorBase.js";
-import { AnalysisResourceConstraintError } from "../../domain/analysisErrorCore.js";
-import { classifyProviderFailure } from "../../providers/classifyProviderFailure.js";
-import { offlineArtifactFailureDialect } from "../../providers/offlineArtifactFailure.js";
-import { fixedAllowanceOptions } from "../../domain/fixedAllowanceRemediation.js";
+import { projectOfflineArtifactFailure } from "../../providers/classifyProviderFailure.js";
 import {
   BINARY_HARDENING_LIMITATIONS,
+  BINARY_HARDENING_TABLE_ENTRY_LIMIT,
+  binaryHardeningBudgetLimit,
   MAX_INSPECT_BINARY_HARDENING_FILE_BYTES,
   type InspectBinaryHardeningInput,
 } from "../../domain/native/binaryHardening.js";
 import { err, ok } from "../../domain/result.js";
 import { BINARY_HARDENING_PROVIDER } from "../../domain/investigationProviders.js";
 import {
-  hasElfMagic,
+  claimsElfImage,
   BinaryResourceFailure,
-  isNativeStructureFailure,
-  binaryResourceCeiling,
 } from "../../domain/binaryContainer.js";
 import { readElfHardeningFromHandle } from "./ElfHardening.js";
 import { readMachoHardeningFromHandle } from "./MachoHardening.js";
@@ -39,14 +34,13 @@ import { readPeHardeningFromHandle } from "./PeHardening.js";
 const OPERATION = "inspect_binary_hardening";
 const HEADER_PREFIX_BYTES = 4096;
 
-/** Portable ELF, PE, and Mach-O hardening reader over one stable regular file. */
 export class BinaryHardeningProvider implements BinaryHardeningPort {
   readonly identity = BINARY_HARDENING_PROVIDER;
   readonly #resources = new ArtifactResourceScope();
 
   close(): Promise<void> {
-    return closeArtifactResources(
-      () => this.#resources.close(),
+    return closeArtifactScope(
+      this.#resources,
       BINARY_HARDENING_PROVIDER,
       OPERATION,
     );
@@ -60,6 +54,7 @@ export class BinaryHardeningProvider implements BinaryHardeningPort {
       | { readonly sha256: string; readonly bytes: number }
       | undefined;
     try {
+      const signal = options?.signal;
       return await this.#resources.run(async () => {
         const report = await withStableArtifactHandle(
           input.path,
@@ -69,7 +64,7 @@ export class BinaryHardeningProvider implements BinaryHardeningPort {
               input.max_file_bytes,
               MAX_INSPECT_BINARY_HARDENING_FILE_BYTES,
             ),
-            signal: options?.signal,
+            signal,
             resourceScope: this.#resources,
             retainBytes: (size) => Math.min(size, HEADER_PREFIX_BYTES),
             onIdentity: (identity) => {
@@ -77,21 +72,22 @@ export class BinaryHardeningProvider implements BinaryHardeningPort {
             },
           },
           async (handle) => {
-            assertArtifactReadActive(options?.signal);
+            assertArtifactReadActive(signal);
             const artifact = {
               path: input.path,
               sha256: handle.sha256,
               bytes: handle.size,
             };
-            if (hasElfMagic(handle.prefix))
+            if (claimsElfImage(handle.prefix, handle.size))
               return {
                 artifact,
                 format: "elf" as const,
                 images: [
                   await readElfHardeningFromHandle(
                     handle,
-                    options?.signal,
+                    signal,
                     input.max_structure_bytes,
+                    input.max_table_entries,
                   ),
                 ],
                 limitations: [...BINARY_HARDENING_LIMITATIONS],
@@ -101,11 +97,7 @@ export class BinaryHardeningProvider implements BinaryHardeningPort {
                 artifact,
                 format: "pe" as const,
                 images: [
-                  await readPeHardeningFromHandle(
-                    handle,
-                    artifact,
-                    options?.signal,
-                  ),
+                  await readPeHardeningFromHandle(handle, artifact, signal),
                 ],
                 limitations: [...BINARY_HARDENING_LIMITATIONS],
               };
@@ -114,15 +106,16 @@ export class BinaryHardeningProvider implements BinaryHardeningPort {
               format: "mach-o" as const,
               images: await readMachoHardeningFromHandle(
                 handle,
-                options?.signal,
+                signal,
+                input.max_table_entries,
               ),
               limitations: [...BINARY_HARDENING_LIMITATIONS],
             };
           },
         );
-        assertArtifactReadActive(options?.signal);
+        assertArtifactReadActive(signal);
         return ok(report);
-      });
+      }, signal);
     } catch (cause) {
       return err(binaryHardeningFailure(cause, input, snapshot));
     }
@@ -134,10 +127,9 @@ const binaryHardeningFailure = (
   input: InspectBinaryHardeningInput,
   snapshot?: { readonly sha256: string; readonly bytes: number },
 ): AnalysisError => {
-  const facts = artifactFilePrimaryFacts(cause);
-  const primary = classifyProviderFailure(
-    facts.cause,
-    offlineArtifactFailureDialect(facts, {
+  return projectOfflineArtifactFailure(
+    cause,
+    {
       providerId: BINARY_HARDENING_PROVIDER.id,
       operation: OPERATION,
       path: input.path,
@@ -146,18 +138,23 @@ const binaryHardeningFailure = (
         artifactReadBudgetConstraint(OPERATION, failure, {
           max_file_bytes: input.max_file_bytes,
         }) ??
-        (isNativeStructureFailure(failure)
-          ? nativeStructureConstraint(OPERATION, failure, input.path)
-          : failure instanceof BinaryResourceFailure
-            ? parseLimitConstraint(OPERATION, "capacity", failure, {
-                path: input.path,
-                ...fixedAllowanceOptions(
-                  "The binary hardening table-entry allowance",
-                  "parser",
-                  binaryResourceCeiling(failure),
+        nativeStructureConstraint(OPERATION, failure, input.path) ??
+        (failure instanceof BinaryResourceFailure &&
+        failure.failure.limit.name === BINARY_HARDENING_TABLE_ENTRY_LIMIT
+          ? parseLimitConstraint(OPERATION, "capacity", failure, {
+              path: input.path,
+              retryable: false,
+              limit: {
+                ...binaryHardeningBudgetLimit(
+                  "max_table_entries",
+                  failure.failure.limit.maximum,
                 ),
-              })
-            : undefined),
+                ...(typeof failure.failure.limit.required === "number"
+                  ? { required_value: failure.failure.limit.required }
+                  : {}),
+              },
+            })
+          : undefined),
       fileSize: (failure) =>
         artifactFileCeilingConstraint(
           OPERATION,
@@ -170,14 +167,7 @@ const binaryHardeningFailure = (
             max_file_bytes: input.max_file_bytes,
           },
         ),
-    }),
-  );
-  return projectStableArtifactFailure(
-    cause,
-    primary,
-    input.path,
-    BINARY_HARDENING_PROVIDER.id,
-    OPERATION,
+    },
     snapshot,
   );
 };

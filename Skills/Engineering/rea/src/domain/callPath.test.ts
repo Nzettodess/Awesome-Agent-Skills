@@ -409,8 +409,6 @@ describe("call path topology and capacity", () => {
       goal: { address: address(length + 1) },
     });
     expect(result).toMatchObject({ status: "found", shortest_hops: length });
-    // The sole path is linear in the supplied Evidence, so it is returned
-    // even though it is larger than the budget for additional paths.
     expect(result.paths).toHaveLength(1);
     expect(result.paths[0]?.nodes).toHaveLength(length + 1);
     expect(result.paths[0]?.edges).toHaveLength(length);
@@ -453,38 +451,36 @@ describe("call path topology and capacity", () => {
 });
 
 describe("directional call relationship coverage", () => {
-  it.each([
-    {
-      directions: ["callers"] as ["callers"],
-      status: "not_found",
-      exhaustive: true,
-    },
-    {
-      directions: ["callees"] as ["callees"],
-      status: "unknown",
-      exhaustive: false,
-    },
-    {
-      directions: ["callers", "callees"] as ["callers", "callees"],
-      status: "unknown",
-      exhaustive: false,
-    },
+  const limitation = "The inventory omitted a reference.";
+  type Limited = Extract<RelationshipCoverage, { status: "unknown" }>;
+
+  it.each<[Limited["limited_directions"], "not_found" | "unknown"]>([
+    [["callers"], "not_found"],
+    [["callees"], "unknown"],
+    [["callers", "callees"], "unknown"],
   ])(
-    "uses $directions coverage for the forward search",
-    ({ directions, status, exhaustive }) => {
-      const limitation = "The inventory omitted a reference.";
-      const relationshipCoverage: RelationshipCoverage = {
-        status: "partial",
-        limitations: [limitation],
+    "searches forward with limited %j coverage as %s",
+    (directions, status) => {
+      const limits = {
         limited_directions: directions,
-        discovery: { callees: { status: "complete" } },
+        discovery: { callees: { status: "complete" as const } },
       };
-      const result = run([
-        observe("0x1000", ["0x2000"], "rea-workflow", { relationshipCoverage }),
-        observe("0x2000", [], "rea-workflow", { relationshipCoverage }),
-      ]);
-      expect(result).toMatchObject({ status, search_scope: { exhaustive } });
-      expect(result.limitations).toContain(limitation);
+      for (const relationshipCoverage of [
+        { status: "partial" as const, limitations: [limitation], ...limits },
+        { status: "unknown" as const, reason: limitation, ...limits },
+      ]) {
+        const result = run([
+          observe("0x1000", ["0x2000"], "rea-workflow", {
+            relationshipCoverage,
+          }),
+          observe("0x2000", [], "rea-workflow", { relationshipCoverage }),
+        ]);
+        expect(result, relationshipCoverage.status).toMatchObject({
+          status,
+          search_scope: { exhaustive: status === "not_found" },
+        });
+        expect(result.limitations).toContain(limitation);
+      }
     },
   );
 });
@@ -503,8 +499,6 @@ describe("call path search extent", () => {
       Object.entries(graph).filter(([address]) => address !== goal),
     );
 
-  // Each case states what the forward search discovers and expands. A terminal
-  // goal is discovered but never expanded, so its callees are not explored.
   it.each([
     {
       label: "goal at depth one with an outgoing edge",
@@ -676,70 +670,6 @@ describe("explicit call relationship coverage", () => {
       explored: { nodes: 2, edges: 1, depth_reached: 1 },
     });
     expect(result.limitations).toEqual([reason]);
-  });
-
-  it("establishes not_found when only caller coverage is unknown", () => {
-    const reason =
-      "Callers: Upstream xrefs do not establish direct caller relationships.";
-    const result = run([
-      observe("0x1000", ["0x2000"], "rea-workflow", {
-        relationshipCoverage: {
-          status: "unknown",
-          reason,
-          limited_directions: ["callers"],
-          discovery: { callees: { status: "complete" } },
-        },
-      }),
-      observe("0x2000", [], "rea-workflow", {
-        relationshipCoverage: {
-          status: "unknown",
-          reason,
-          limited_directions: ["callers"],
-          discovery: { callees: { status: "complete" } },
-        },
-      }),
-    ]);
-    expect(result).toMatchObject({
-      status: "not_found",
-      search_scope: { exhaustive: true },
-    });
-    expect(result.limitations).toContain(reason);
-  });
-
-  it("stays unknown when callee coverage is unknown", () => {
-    const reason =
-      "Callees: Upstream callees capped results at 500; additional callees remain unknown.";
-    const result = run([
-      observe("0x1000", ["0x2000"], "rea-workflow", {
-        relationshipCoverage: unknownCoverage(reason, ["callees"]),
-      }),
-      observe("0x2000", [], "rea-workflow", {
-        relationshipCoverage: unknownCoverage(reason, ["callees"]),
-      }),
-    ]);
-    expect(result).toMatchObject({
-      status: "unknown",
-      search_scope: { exhaustive: false },
-    });
-    expect(result.limitations).toContain(reason);
-  });
-
-  it("stays unknown when both caller and callee coverage are unknown", () => {
-    const reason =
-      "Callers: Upstream xrefs do not establish direct caller relationships. Callees: Upstream callees are not observed.";
-    const result = run([
-      observe("0x1000", ["0x2000"], "rea-workflow", {
-        relationshipCoverage: unknownCoverage(reason, ["callers", "callees"]),
-      }),
-      observe("0x2000", [], "rea-workflow", {
-        relationshipCoverage: unknownCoverage(reason, ["callers", "callees"]),
-      }),
-    ]);
-    expect(result).toMatchObject({
-      status: "unknown",
-      search_scope: { exhaustive: false },
-    });
-    expect(result.limitations).toContain(reason);
   });
 
   it("ignores incomplete relationship coverage outside the reachable search closure", () => {
@@ -951,9 +881,6 @@ it("keeps an absent path unknown when only callee facet availability is declared
   expect(result.status).toBe("unknown");
   expect(result.limitations).toContain("Graph callees unavailable");
 });
-// Two functions per layer, each reaching both functions of the next layer. One
-// dossier per function keeps the supplied input linear in `layers` while the
-// number of distinct shortest paths doubles with every added layer.
 const lattice = (
   layers: number,
 ): { functions: Evidence[]; start: string; goal: string } => {
@@ -1012,7 +939,6 @@ describe("call path enumeration capacity", () => {
     expect(bounded.paths_truncated).toBe(true);
     expect(wider.paths).toHaveLength(shortestPathTotal(8));
     expect(wider.paths_truncated).toBe(false);
-    // Widening the capacity extends the list; it never reorders the prefix.
     expect(wider.paths.slice(0, 32)).toEqual(bounded.paths);
     expect(bounded.total_shortest_paths).toBe(shortestPathTotal(8));
     expect(wider.total_shortest_paths).toBe(shortestPathTotal(8));
@@ -1052,9 +978,6 @@ describe("call path enumeration capacity", () => {
   it("reports no paths and no truncation when no shortest path exists", () => {
     const result = run([observe("0x1000", []), observe("0x4000", [])]);
     expect(result).toMatchObject({
-      // The supplied dossiers do not commit complete relationship coverage, so
-      // the narrower observed_status carries the absence while status stays
-      // unknown; only a complete discovery may publish not_found.
       status: "unknown",
       search_scope: { observed_status: "not_found" },
       paths: [],
@@ -1066,8 +989,6 @@ describe("call path enumeration capacity", () => {
   });
 
   it("marks a count that exceeds the exactly representable range as a lower bound", () => {
-    // 2^52 paths is still exact; one more layer doubles it past 2^53 - 1, where
-    // a plain number can no longer distinguish the total from its own bound.
     const withinRange = lattice(53);
     const exact = latticePath(withinRange);
     expect(exact.total_shortest_paths).toBe(2 ** 52);
@@ -1079,8 +1000,6 @@ describe("call path enumeration capacity", () => {
     expect(capped.total_shortest_paths_capped).toBe(true);
     expect(capped.total_shortest_paths).toBe(Number.MAX_SAFE_INTEGER);
     expect(capped.paths.length).toBeLessThanOrEqual(64);
-    // The byte budget bounds the serialized representation, and a bounded prefix
-    // of this lattice fits it, so the count capacity is what truncates here.
     expect(capped.paths_limited_by_bytes).toBe(false);
     expect(capped.paths_truncated).toBe(true);
     expect(callPathResultSchema.parse(capped)).toEqual(capped);
@@ -1097,8 +1016,6 @@ describe("call path representation budget", () => {
     expect(Buffer.byteLength(JSON.stringify(result.paths))).toBeLessThanOrEqual(
       CALL_PATH_REPRESENTATION_BUDGET_BYTES,
     );
-    // Every lattice path serializes to the same size, so exact accounting
-    // stops only when one more path and its separator would not fit.
     const used = Buffer.byteLength(JSON.stringify(result.paths));
     const onePath = Buffer.byteLength(JSON.stringify(result.paths[0]));
     expect(CALL_PATH_REPRESENTATION_BUDGET_BYTES - used).toBeLessThan(
@@ -1107,8 +1024,6 @@ describe("call path representation budget", () => {
   });
 
   it("returns the first shortest path and bounds the paths after it", () => {
-    // Two shortest paths, each larger than the whole budget: the first is
-    // returned, and the budget stops the second.
     const oversizedName = "n".repeat(CALL_PATH_REPRESENTATION_BUDGET_BYTES);
     const functions = [
       observe("0x1000", ["0x2000", "0x3000"], "rea-workflow", {

@@ -259,13 +259,80 @@ const DECLARATOR_NON_NAME_PARTS: ReadonlySet<string> = new Set([
   'parameter_list', 'trailing_return_type', 'noexcept', 'throw_specifier', 'requires_clause',
 ]);
 
-/**
- * Single-argument macros are ambiguous without their definition (#1373).
- * Require a preceding local #define whose replacement uses its sole parameter
- * as the function declarator; registration, token-pasting, and K&R forms stay
- * untouched. Walk enclosing scopes, but never guess across conditional macros.
- */
+/** Recover only when a preceding local #define uses its parameter as the function name. */
 function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): string | undefined {
+  const cached = SINGLE_ARG_MACRO_NAMES.get(node.tree);
+  if (cached instanceof Map) return cached.get(node.id);
+  const call = singleArgMacroCall(node);
+  if (!call) return undefined;
+
+  if (cached) {
+    if (cached.nodeId === node.id) return cached.name;
+    const names = singleArgMacroNames(node.tree.rootNode, source);
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, names);
+    return names.get(node.id);
+  }
+
+  // C and C++ grammars use this token for both kinds of #define.
+  if (!/#[ \t]*define/.test(source)) {
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, new Map());
+    return undefined;
+  }
+  const definition = singleArgMacroDefinitionBefore(node, getNodeText(call.macro, source));
+  const name = definition && definesSingleArgMacroName(definition, source)
+    ? getNodeText(call.argument, source)
+    : undefined;
+  SINGLE_ARG_MACRO_NAMES.set(node.tree, { nodeId: node.id, name });
+  return name;
+}
+
+const SINGLE_ARG_MACRO_NAMES = new WeakMap<
+  SyntaxNode['tree'], Map<number, string> | { nodeId: number; name: string | undefined }
+>();
+
+/** Read the first invocation's preceding siblings in each enclosing scope, skipping their subtrees. */
+function singleArgMacroDefinitionBefore(node: SyntaxNode, macroName: string): SyntaxNode | undefined {
+  const start = node.startIndex;
+  const end = node.endIndex;
+  const cursor = node.tree.rootNode.walk();
+  let definition: SyntaxNode | undefined;
+  try {
+    scopes: while (cursor.gotoFirstChild()) {
+      do {
+        if (cursor.endIndex >= end) {
+          const type = cursor.nodeType;
+          if (cursor.nodeId === node.id) return definition;
+          if (cursor.startIndex > start) break scopes;
+          if (type === 'preproc_else' || type.startsWith('preproc_elif')) definition = undefined;
+          continue scopes;
+        }
+        if (!cursor.nodeIsNamed) continue;
+        const type = cursor.nodeType;
+        if (type.startsWith('preproc_if')) {
+          definition = undefined;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const directive = cursor.currentNode;
+          if (singleArgMacroDirectiveName(directive, type) === macroName) {
+            definition = type === 'preproc_function_def' ? directive : undefined;
+          }
+        }
+      } while (cursor.gotoNextSibling());
+      break;
+    }
+    return undefined;
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** The binding affected by #define or #undef. Other preprocessor calls have no binding. */
+function singleArgMacroDirectiveName(node: SyntaxNode, type: string): string | undefined {
+  if (type !== 'preproc_call') return getChildByField(node, 'name')?.text;
+  if (getChildByField(node, 'directive')?.text !== '#undef') return undefined;
+  return getChildByField(node, 'argument')?.text.trim();
+}
+
+function singleArgMacroCall(node: SyntaxNode): { macro: SyntaxNode; argument: SyntaxNode } | undefined {
   if (node.type !== 'function_definition') return undefined;
   const declarator = getChildByField(node, 'declarator');
   let macro: SyntaxNode | null = null;
@@ -285,27 +352,92 @@ function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): str
     argument = param.namedChild(0);
     if (argument?.type !== 'type_identifier') return undefined;
   }
-  if (!macro || !argument) return undefined;
-  const macroName = getNodeText(macro, source);
-  for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
-    if (scope.type === 'preproc_else' || scope.type.startsWith('preproc_elif')) return undefined;
-    for (let prev = scope.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-      if (prev.type.startsWith('preproc_if')) return undefined;
-      if (prev.type === 'preproc_call' && getChildByField(prev, 'directive')?.text === '#undef' &&
-          getChildByField(prev, 'argument')?.text.trim() === macroName) return undefined;
-      if (prev.type !== 'preproc_function_def' && prev.type !== 'preproc_def') continue;
-      if (getChildByField(prev, 'name')?.text !== macroName) continue;
-      const params = getChildByField(prev, 'parameters');
-      const param = params?.namedChild(0);
-      const value = getChildByField(prev, 'value');
-      if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return undefined;
-      const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
-      const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
-      if (!match || /\btypedef\b/.test(replacement) || match[1] !== param.text) return undefined;
-      return getNodeText(argument, source);
+  return macro && argument ? { macro, argument } : undefined;
+}
+
+function definesSingleArgMacroName(node: SyntaxNode, source: string): boolean {
+  const params = getChildByField(node, 'parameters');
+  const param = params?.namedChild(0);
+  const value = getChildByField(node, 'value');
+  if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return false;
+  const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
+  const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
+  return !!match && !/\btypedef\b/.test(replacement) && match[1] === param.text;
+}
+
+/**
+ * Read each scope in source order. A binding is usable only in the branch epoch
+ * that saw it. An #else or #elif hides outer bindings inside that branch, and an
+ * earlier #if hides them from following siblings. Undo a scope's own writes on
+ * exit so its definitions cannot reach other scopes.
+ */
+function singleArgMacroNames(root: SyntaxNode, source: string): Map<number, string> {
+  const names = new Map<number, string>();
+  type Binding = { epoch: number; definition: SyntaxNode; valid?: boolean };
+  const bindings = new Map<string, Binding>();
+  let nextEpoch = 0;
+
+  type Scope = { epoch: number; saved?: Map<string, Binding | undefined> };
+  const scopes: Scope[] = [{ epoch: 0 }];
+  const cursor = root.walk();
+  let leaving = false;
+  try {
+    if (!cursor.gotoFirstChild()) return names;
+    while (scopes.length) {
+      const scope = scopes[scopes.length - 1]!;
+      if (cursor.nodeIsNamed) {
+        const type = cursor.nodeType;
+        if (!leaving) {
+          if (bindings.size && type === 'function_definition') {
+            const child = cursor.currentNode;
+            const call = singleArgMacroCall(child);
+            if (call) {
+              const binding = bindings.get(getNodeText(call.macro, source));
+              if (binding?.epoch === scope.epoch &&
+                  (binding.valid ??= definesSingleArgMacroName(binding.definition, source))) {
+                names.set(child.id, getNodeText(call.argument, source));
+              }
+            }
+          }
+          if (cursor.gotoFirstChild()) {
+            const alternative = type === 'preproc_else' || type.startsWith('preproc_elif');
+            scopes.push({ epoch: alternative ? ++nextEpoch : scope.epoch });
+            continue;
+          }
+        }
+
+        // A directive or conditional affects the siblings after it.
+        if (type.startsWith('preproc_if')) {
+          scope.epoch = ++nextEpoch;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const child = cursor.currentNode;
+          const name = singleArgMacroDirectiveName(child, type);
+          if (name !== undefined) {
+            scope.saved ??= new Map();
+            if (!scope.saved.has(name)) scope.saved.set(name, bindings.get(name));
+            // Even an invalid redefinition masks an earlier one. Read its replacement if used.
+            if (type === 'preproc_function_def') bindings.set(name, { epoch: scope.epoch, definition: child });
+            else bindings.delete(name);
+          }
+        }
+      }
+
+      leaving = !cursor.gotoNextSibling();
+      if (leaving) {
+        scopes.pop();
+        if (scope.saved) {
+          for (const [name, previous] of scope.saved) {
+            if (previous === undefined) bindings.delete(name);
+            else bindings.set(name, previous);
+          }
+        }
+        cursor.gotoParent();
+      }
     }
+  } finally {
+    cursor.delete();
   }
-  return undefined;
+  return names;
 }
 
 /**
@@ -564,9 +696,24 @@ function extractCppReturnType(node: SyntaxNode, source: string): string | undefi
   return normalizeCppReturnType(getNodeText(typeNode, source));
 }
 
+/** C parses an implicit-int definition `f(void) { … }` as a type `f` and declarator `(void)`. */
+function implicitCIntFunctionName(node: SyntaxNode, source: string): string | undefined {
+  if (node.type !== 'function_definition') return undefined;
+  const declarator = getChildByField(node, 'declarator');
+  if (declarator?.type !== 'parenthesized_declarator') return undefined;
+  const type = getChildByField(node, 'type');
+  if (type?.type !== 'type_identifier') return undefined;
+  const parts = declarator.namedChildren.filter((child) => child.type !== 'comment');
+  const parameter = parts[0];
+  if (parts.length !== 1 || parameter?.type !== 'identifier' || getNodeText(parameter, source) !== 'void') return undefined;
+  return getNodeText(type, source);
+}
+
 export const cExtractor: LanguageExtractor = {
   resolveName: (node, source) =>
-    recoverSingleArgMacroDefinedName(node, source) ?? unnamedTypeVariableName(node, source),
+    recoverSingleArgMacroDefinedName(node, source) ??
+    implicitCIntFunctionName(node, source) ??
+    unnamedTypeVariableName(node, source),
   // A struct, union or enum defined in a declaration's type is documented by
   // the comment above the declaration.
   getDeclarationWrapper: (node) => definingDeclaration(node) ?? undefined,
@@ -592,7 +739,9 @@ export const cExtractor: LanguageExtractor = {
   bodyField: 'body',
   paramsField: 'parameters',
   isConst: isConstDeclaration,
-  getReturnType: extractCppReturnType,
+  // A proven macro takes precedence even for an invocation spelled MACRO(void).
+  getReturnType: (node, source, name) =>
+    name && implicitCIntFunctionName(node, source) === name ? undefined : extractCppReturnType(node, source),
   resolveTypeAliasKind: (node, _source) => {
     // C typedef: `typedef enum { ... } name;` or `typedef struct { ... } name;`
     // The inner enum_specifier/struct_specifier is anonymous, but we want the typedef name
@@ -897,30 +1046,63 @@ const CPP_PAREN_KEYWORDS = new Set([
  */
 const CPP_TRAILING_ATTR_CANDIDATE_RE =
   /\)((?:\s*(?:const|volatile|noexcept|override|final|&&|&)(?![\w]))*)\s*(?=[A-Z][A-Z0-9_]{2,}\b)/g;
-const CPP_TRAILING_ATTR_RUN_RE =
-  /(?:[A-Z][A-Z0-9_]{2,}\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*)+/y;
+// One macro of the run, sticky. The run is `(?:…)+` of these, and as nothing
+// follows it, the run is these read one after another, each the one way the
+// run reads it: see cppMacroRunEnd.
+const CPP_TRAILING_ATTR_ITEM_RE =
+  /[A-Z][A-Z0-9_]{2,}\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*/y;
 const CPP_TRAILING_ATTR_FOLLOW_RE = /(?:\{|;|=(?!=)|:(?!:)|->|(?:override|final|const|noexcept)\b)/y;
 export function blankCppTrailingAttributeMacros(source: string): string {
   if (!/\)[\s\w&]*?\b[A-Z][A-Z0-9_]{2,}\b/.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
   const re = new RegExp(CPP_TRAILING_ATTR_CANDIDATE_RE.source, 'g');
-  const run = new RegExp(CPP_TRAILING_ATTR_RUN_RE.source, 'y');
+  const item = new RegExp(CPP_TRAILING_ATTR_ITEM_RE.source, 'y');
   const follow = new RegExp(CPP_TRAILING_ATTR_FOLLOW_RE.source, 'y');
+  const runEnds = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const macroStart = m.index + m[0].length;
     if (/\n[ \t]*\r?\n/.test(m[0])) continue;
-    run.lastIndex = macroStart;
-    const r = run.exec(code);
-    if (!r) continue;
-    follow.lastIndex = macroStart + r[0].length;
+    const runEnd = cppMacroRunEnd(code, macroStart, item, runEnds);
+    if (runEnd === macroStart) continue;
+    follow.lastIndex = runEnd;
     if (!follow.test(code)) continue;
     if (!closesParameterList(code, m.index)) continue;
-    pushCppRunTokens(spans, r[0], macroStart);
-    re.lastIndex = macroStart + r[0].length;
+    pushCppRunTokens(spans, code.slice(macroStart, runEnd), macroStart);
+    re.lastIndex = runEnd;
   }
   return blankCppSpans(source, spans, code);
+}
+
+/**
+ * Where the run `(?:item)+` read at `start` ends (`start` itself when no
+ * macro starts there), with `item` sticky. Nothing follows the loop, so the
+ * run is `item`'s match at `start`, then at where that ends, and so on until
+ * it fails; each match depends only on where it starts. So a run read from a
+ * macro of an earlier run is the rest of that run and ends where it ends:
+ * `ends` keeps that end for the start of every macro read, and a run that
+ * reaches one stops there. A candidate inside a macro's arguments starts no
+ * macro of the run around it, and reads its own. Without this, a file of
+ * thousands of macro lines read every line after each line's `)` (the square
+ * of the file); with it, each macro is read once a pass.
+ */
+function cppMacroRunEnd(code: string, start: number, item: RegExp, ends: Map<number, number>): number {
+  const read: number[] = [];
+  let at = start;
+  let end = ends.get(at);
+  while (end === undefined) {
+    item.lastIndex = at;
+    if (!item.test(code)) {
+      end = at;
+      break;
+    }
+    read.push(at);
+    at = item.lastIndex;
+    end = ends.get(at);
+  }
+  for (const s of read) ends.set(s, end);
+  return end;
 }
 
 // Type keywords that may stand right before a declared name (`int count_ …`).
@@ -958,14 +1140,17 @@ const CPP_KEYWORDS = new Set([
  * C++-only.
  */
 const CPP_DECLARATOR_ATTR_CANDIDATE_RE = /(?<![\w$])[A-Z][A-Z0-9]*_[A-Z0-9_]*\b/g;
-const CPP_DECLARATOR_ATTR_RUN_RE =
-  /(?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*)+/y;
+// One macro of a declarator's run of them (`(?:…)+` of these is the run),
+// sticky: see cppMacroRunEnd.
+const CPP_DECLARATOR_ATTR_ITEM_RE =
+  /[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*/y;
 export function blankCppDeclaratorAttributeMacros(source: string): string {
   if (!/[\w\]]\s+[A-Z][A-Z0-9]*_[A-Z0-9_]*\s*[(;=,)]/.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
   const re = new RegExp(CPP_DECLARATOR_ATTR_CANDIDATE_RE.source, 'g');
-  const run = new RegExp(CPP_DECLARATOR_ATTR_RUN_RE.source, 'y');
+  const item = new RegExp(CPP_DECLARATOR_ATTR_ITEM_RE.source, 'y');
+  const runEnds = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const macroStart = m.index;
@@ -973,12 +1158,11 @@ export function blankCppDeclaratorAttributeMacros(source: string): string {
     let last = macroStart - 1;
     while (last >= 0 && /\s/.test(code[last] as string)) last--;
     if (last === macroStart - 1 || last < 0 || !/[\w\]]/.test(code[last] as string)) continue;
-    run.lastIndex = macroStart;
-    const r = run.exec(code);
-    if (!r || !/^[;,)]|^=(?!=)/.test(code.slice(macroStart + r[0].length, macroStart + r[0].length + 2))) continue;
+    const runEnd = cppMacroRunEnd(code, macroStart, item, runEnds);
+    if (runEnd === macroStart || !/^[;,)]|^=(?!=)/.test(code.slice(runEnd, runEnd + 2))) continue;
     if (code[last] !== ']' && !followsDeclaredName(code, last)) continue;
-    pushCppRunTokens(spans, r[0], macroStart);
-    re.lastIndex = macroStart + r[0].length;
+    pushCppRunTokens(spans, code.slice(macroStart, runEnd), macroStart);
+    re.lastIndex = runEnd;
   }
   return blankCppSpans(source, spans, code);
 }
@@ -1050,27 +1234,90 @@ function closesParameterList(code: string, close: number): boolean {
 const CPP_TYPE_ARGS = '<(?:[^<>;{}]|<(?:[^<>;{}]|<[^<>;{}]*>)*>)*>';
 const CPP_TYPE_NAME = `(?:::\\s*)?(?!(?:const|volatile|operator|return)\\b)[A-Za-z_]\\w*(?:\\s*${CPP_TYPE_ARGS})?(?:\\s*::\\s*[A-Za-z_]\\w*(?:\\s*${CPP_TYPE_ARGS})?)*`;
 const CPP_DECLARED_NAME = '(?:(?:::\\s*)?~?[A-Za-z_]\\w*(?:\\s*::\\s*~?[A-Za-z_]\\w*)*\\s*[(;=[{]|operator\\b)';
-const CPP_LEADING_ATTR_RE = new RegExp(
-  '(^[ \\t]*|\\]\\][ \\t]*)((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\\s+)+)(?=' +
-    '(?:static|inline|virtual|explicit|constexpr|consteval|constinit|friend|extern|thread_local|mutable|' +
-    'typedef|using|template|typename|class|struct|union|enum|void|bool|char|char8_t|char16_t|char32_t|' +
-    'wchar_t|short|int|long|float|double|signed|unsigned|auto|decltype|return)\\b|\\[\\[|' +
-    // An out-of-line constructor or destructor: `Any::Impl_::Impl_(`, `Any::~Any(`.
-    '(?:[A-Za-z_]\\w*\\s*::\\s*)*([A-Za-z_]\\w*)\\s*::\\s*~?\\3\\s*\\(|' +
-    `(?:(?:const|volatile)\\s+)*${CPP_TYPE_NAME}(?:\\s*(?:const|volatile)\\b)?(?:\\s*[*&]+\\s*|\\s+)(?:(?:const|volatile)\\s+)?${CPP_DECLARED_NAME})`,
-  'gm'
-);
+/**
+ * What must follow the macros (the lookahead), its constructor's name the
+ * group numbered `nameGroup`.
+ */
+const cppLeadingAttrFollow = (nameGroup: number): string =>
+  '(?:static|inline|virtual|explicit|constexpr|consteval|constinit|friend|extern|thread_local|mutable|' +
+  'typedef|using|template|typename|class|struct|union|enum|void|bool|char|char8_t|char16_t|char32_t|' +
+  'wchar_t|short|int|long|float|double|signed|unsigned|auto|decltype|return)\\b|\\[\\[|' +
+  // An out-of-line constructor or destructor: `Any::Impl_::Impl_(`, `Any::~Any(`.
+  `(?:[A-Za-z_]\\w*\\s*::\\s*)*([A-Za-z_]\\w*)\\s*::\\s*~?\\${nameGroup}\\s*\\(|` +
+  `(?:(?:const|volatile)\\s+)*${CPP_TYPE_NAME}(?:\\s*(?:const|volatile)\\b)?(?:\\s*[*&]+\\s*|\\s+)(?:(?:const|volatile)\\s+)?${CPP_DECLARED_NAME}`;
+/**
+ * The pattern, CPP_LEADING_ATTR_RE, is `(^[ \t]*|\]\][ \t]*)((?:ITEM)+)(?=FOLLOW)`
+ * under `gm`, with ITEM a macro and the spaces after it, and FOLLOW
+ * cppLeadingAttrFollow(3). It is read in three pieces (see
+ * cppLeadingRunEnd): where a match may start (a line start or `]]`, its
+ * blanks, and a macro), each macro of the run, and the lookahead.
+ */
+const CPP_LEADING_ATTR_START_RE = /(^[ \t]*|\]\][ \t]*)(?=[A-Z][A-Z0-9]*_[A-Z0-9_]*\s)/gm;
+const CPP_LEADING_ATTR_ITEM_RE = /[A-Z][A-Z0-9]*_[A-Z0-9_]*\s+/y;
+const CPP_LEADING_ATTR_FOLLOW_RE = new RegExp(`(?=${cppLeadingAttrFollow(1)})`, 'y');
 export function blankCppLeadingAttributeMacros(source: string): string {
   if (!/(?:^|\]\])[ \t]*[A-Z][A-Z0-9]*_[A-Z0-9_]*\s/m.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
-  const re = new RegExp(CPP_LEADING_ATTR_RE.source, 'gm');
+  const re = new RegExp(CPP_LEADING_ATTR_START_RE.source, 'gm');
+  const item = new RegExp(CPP_LEADING_ATTR_ITEM_RE.source, 'y');
+  const follow = new RegExp(CPP_LEADING_ATTR_FOLLOW_RE.source, 'y');
+  const farthest = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const start = m.index + (m[1] as string).length;
-    pushCppRunTokens(spans, m[2] as string, start);
+    const end = cppLeadingRunEnd(code, start, item, follow, farthest);
+    if (end < 0) {
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    pushCppRunTokens(spans, code.slice(start, end), start);
+    re.lastIndex = end;
   }
   return blankCppSpans(source, spans, code);
+}
+
+/**
+ * Where CPP_LEADING_ATTR_RE's run that starts with the macro at `start` ends,
+ * or -1 for no match. The run is greedy, and when the lookahead fails after
+ * it the engine gives back macros from the end one at a time (a shorter
+ * macro or fewer of its spaces leaves a name unit or a space where the
+ * lookahead needs neither), so the match ends after the macro farthest along
+ * the run after which the lookahead holds. Each macro depends only on where
+ * it starts, so the run from a later macro of an earlier run is the rest of
+ * it: `farthest` keeps, for the start of every macro read, the farthest place
+ * at or after it in its run where the lookahead holds (-1 for none), and a
+ * run that reaches one stops there. Without it, a file of macros alone on
+ * their lines read every line after each line (the square of the file), and
+ * tried the lookahead at each.
+ */
+function cppLeadingRunEnd(code: string, start: number, item: RegExp, follow: RegExp, farthest: Map<number, number>): number {
+  const holds = (at: number): boolean => {
+    follow.lastIndex = at;
+    return follow.test(code);
+  };
+  item.lastIndex = start;
+  if (!item.test(code)) return -1;
+  const read: number[] = [];
+  let at = item.lastIndex;
+  let found = farthest.get(at);
+  while (found === undefined) {
+    item.lastIndex = at;
+    if (!item.test(code)) {
+      // The run's end, after its last macro.
+      found = holds(at) ? at : -1;
+      break;
+    }
+    read.push(at);
+    at = item.lastIndex;
+    found = farthest.get(at);
+  }
+  for (let k = read.length - 1; k >= 0; k--) {
+    const s = read[k] as number;
+    if (found < 0 && holds(s)) found = s;
+    farthest.set(s, found);
+  }
+  return found;
 }
 
 /**
@@ -1188,6 +1435,11 @@ export function recoverMangledCppName(name: string): string {
   return candidate;
 }
 
+// restoreDirectiveLines pairs lines by index, so preserve line endings as well as length.
+function blankKeepingLineEndings(match: string): string {
+  return match.includes('\n') || match.includes('\r') ? match.replace(/[^\r\n]/g, ' ') : ' '.repeat(match.length);
+}
+
 /**
  * Blank Metal Shading Language `[[attribute]]` annotations before parsing.
  * MSL (≈ C++14) puts attributes AFTER the declarator — `float4 position
@@ -1213,7 +1465,7 @@ const METAL_ATTRIBUTE_RE =
   /\[\[\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?)*\s*\]\]/g;
 export function blankMetalAttributes(source: string): string {
   if (source.indexOf('[[') === -1) return source;
-  return source.replace(METAL_ATTRIBUTE_RE, (m) => ' '.repeat(m.length));
+  return source.replace(METAL_ATTRIBUTE_RE, blankKeepingLineEndings);
 }
 
 /**
@@ -1261,6 +1513,67 @@ export function maskCppRawStrings(source: string): { source: string; restore: (b
       }
       return chars.join('');
     },
+  };
+}
+
+/**
+ * A call scanner starts just after its own opener, even inside a quote that
+ * an earlier candidate would skip. After a file's worth of direct scans,
+ * compute each suffix's first closing parenthesis at depth one. A nested
+ * opener jumps past its own close, and a quote jumps past its matching quote.
+ * Zero marks a suffix that never closes.
+ */
+function macroCallEnds(source: string, skipQuotes: boolean): (open: number) => number {
+  let remaining = source.length;
+  let ends: Uint32Array | undefined;
+  return (open) => {
+    if (!ends && remaining <= 0) {
+      ends = new Uint32Array(source.length + 1);
+      let doubleEnd = 0;
+      let singleEnd = 0;
+      let doubleEndAfterEscape = 0;
+      let singleEndAfterEscape = 0;
+      for (let i = source.length - 1; i > open; i--) {
+        const previousDoubleEnd = doubleEnd;
+        const previousSingleEnd = singleEnd;
+        let end = ends[i + 1]!;
+        const c = source[i];
+        if (c === '(') end = ends[end]!;
+        else if (c === ')') end = i + 1;
+        else if (skipQuotes) {
+          if (c === '"') {
+            end = ends[doubleEnd]!;
+            doubleEnd = i + 1;
+          } else if (c === "'") {
+            end = ends[singleEnd]!;
+            singleEnd = i + 1;
+          } else if (c === '\\') {
+            doubleEnd = doubleEndAfterEscape;
+            singleEnd = singleEndAfterEscape;
+          }
+        }
+        ends[i] = end;
+        doubleEndAfterEscape = previousDoubleEnd;
+        singleEndAfterEscape = previousSingleEnd;
+      }
+    }
+    if (ends) return ends[open + 1]!;
+
+    let depth = 1;
+    let i = open + 1;
+    for (; i < source.length; i++) {
+      const c = source[i];
+      if (skipQuotes && (c === '"' || c === "'")) {
+        i++;
+        while (i < source.length && source[i] !== c) {
+          if (source[i] === '\\') i++;
+          i++;
+        }
+      } else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) break;
+    }
+    remaining -= i - open;
+    return i < source.length ? i + 1 : 0;
   };
 }
 
@@ -1313,33 +1626,15 @@ export function blankCppAnnotationMacroCalls(source: string, options: { keepCRet
   if (!/^[ \t]*[A-Z][A-Z0-9_]{2,}\s*\(/m.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = /^([ \t]*)([A-Z][A-Z0-9_]{2,})(\s*)\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
     const macroStart = m.index + (m[1] ?? '').length; // skip leading indent
     const open = m.index + m[0].length - 1; // index of the opening '('
-    let i = open;
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(open);
+    if (end === 0) continue;
     let j = end;
     while (j < source.length && /\s/.test(source[j] as string)) j++;
     const after = source[j];
@@ -1400,6 +1695,14 @@ function isCReturnTypeMacro(source: string, lineStart: number, open: number, end
 }
 
 /**
+ * A line's `//` comment, to the end of the line, for a line cut from the
+ * source at its `\n`. In a CRLF file such a line still ends in `\r`, which `.`
+ * does not match: with `$` right after the `.*` no comment matched there, and
+ * it was read as code.
+ */
+const LINE_COMMENT_RE = /\/\/.*\r?$/;
+
+/**
  * Whether the line right above `lineStart` leaves a declaration open: its
  * code ends in a type's last token (`unsigned long`, `char *`, `size_t
  * JEMALLOC_NOTHROW`). A blank line, a directive, or a comment closes none.
@@ -1407,7 +1710,7 @@ function isCReturnTypeMacro(source: string, lineStart: number, open: number, end
 function opensCDeclaration(source: string, lineStart: number): boolean {
   if (lineStart === 0) return false;
   const from = source.lastIndexOf('\n', lineStart - 2) + 1;
-  const line = source.slice(from, lineStart - 1).replace(/\/\/.*$/, '').trim();
+  const line = source.slice(from, lineStart - 1).replace(LINE_COMMENT_RE, '').trim();
   return line !== '' && !line.startsWith('#') && /[\w*]$/.test(line);
 }
 
@@ -1473,25 +1776,35 @@ export function blankLoneMacroLines(source: string, rules: LoneMacroRules = C_LO
   const lines = source.split('\n');
   const content = (l: string): string => l.replace(/\r$/, '').trim();
   let changed = false;
+  // The nearest line above whose content is not blank, as the lines are now
+  // (a macro blanked above is blank): kept as the loop goes rather than
+  // looked for, which walked back over every macro blanked before it. And
+  // what the code of that line ends in, read once for it.
+  let prev = -1;
+  let codeOf = -1;
+  let prevCode = '';
+  const firstCode = new Map<number, string | null>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] as string;
+    if (i > 0 && content(lines[i - 1] as string) !== '') prev = i - 1;
     const m = LONE_MACRO_LINE_RE.exec(line);
     if (!m) continue;
     // Underscore requirement rides the macro convention (FMT_BEGIN_NAMESPACE,
     // Q_OBJECT); a solid all-caps word (`NDEBUG`-style) alone is too risky.
     if (!(m[1] as string).includes('_')) continue;
-    let prev = i - 1;
-    while (prev >= 0 && content(lines[prev] as string) === '') prev--;
     // Judged on the line's code: a comment — `/// @sa https://…/meta/`, a
     // block comment's `*/` — ends in whatever it likes but continues nothing,
     // while `CURLE_TOO_LARGE, /* 100 */` continues with its comma. A template
     // head (`template<typename T, typename... Args>`) before a declaration
     // continues nothing either.
-    const prevText = prev >= 0 ? content(lines[prev] as string) : '';
-    const prevCode = /^(?:\/\/|\/\*|\*)/.test(prevText) ? '' : prevText.replace(/\/\*.*?\*\/|\/\/.*$/g, '').trim();
+    if (codeOf !== prev) {
+      const prevText = prev >= 0 ? content(lines[prev] as string) : '';
+      prevCode = /^(?:\/\/|\/\*|\*)/.test(prevText) ? '' : withoutLineComments(prevText).trim();
+      codeOf = prev;
+    }
     const directiveEnds = prevCode.startsWith('#') && !prevCode.endsWith('\\');
     if (prevCode !== '' && !directiveEnds && !/^template\s*</.test(prevCode) && LONE_MACRO_CONTINUATION_END_RE.test(prevCode)) continue;
-    const first = firstCodeCharAfter(lines, i + 1);
+    const first = firstCodeCharAfter(lines, i + 1, firstCode);
     if (first !== undefined && !rules.nextCode.test(first)) continue;
     if (rules.keepsSoleStatement && prevCode.endsWith('{') && first === '}') continue;
     const start = line.indexOf(m[1] as string);
@@ -1503,10 +1816,23 @@ export function blankLoneMacroLines(source: string, rules: LoneMacroRules = C_LO
 }
 
 /** The first character of code at or after line `from`, past blank lines and
- * comments; undefined at the end of the file. */
-function firstCodeCharAfter(lines: readonly string[], from: number): string | undefined {
+ * comments; undefined at the end of the file. A line read with or without a
+ * block comment open at its start always gives the same answer, so `known`
+ * keeps it by the line and that state, and a search that reaches a line read
+ * before stops there: lines of lone macros, each followed by a line that opens
+ * a comment closed only far below, read to that close from every macro. */
+function firstCodeCharAfter(lines: readonly string[], from: number, known: Map<number, string | null>): string | undefined {
   let inBlock = false;
+  const read: number[] = [];
+  let found: string | null = null;
   for (let k = from; k < lines.length; k++) {
+    const key = 2 * k + (inBlock ? 1 : 0);
+    const answer = known.get(key);
+    if (answer !== undefined) {
+      found = answer;
+      break;
+    }
+    read.push(key);
     let text = (lines[k] as string).trim();
     for (;;) {
       if (inBlock) {
@@ -1519,9 +1845,58 @@ function firstCodeCharAfter(lines: readonly string[], from: number): string | un
       else if (text.startsWith('/*')) { inBlock = true; text = text.slice(2); continue; }
       break;
     }
-    if (text !== '') return text[0];
+    if (text !== '') {
+      found = text[0] as string;
+      break;
+    }
   }
-  return undefined;
+  for (const key of read) known.set(key, found);
+  return found ?? undefined;
+}
+
+/**
+ * `text.replace(/\/\*.*?\*\/|\/\/.*$/g, '')`, read once from the left: a
+ * comment's opening goes with the first close after it when no line
+ * terminator stands between (`.` reads none), and a `//` with the rest when
+ * no line terminator follows it (`$` is the text's end). Where the next close
+ * and the next line terminator stand is kept and looked for again only once
+ * passed: the pattern read the text to its end for every opening with no
+ * close after it, and for every `//` before a lone `\r`.
+ */
+function withoutLineComments(text: string): string {
+  let close = -2;
+  let terminator = -2;
+  const closeFrom = (x: number): number => {
+    if (close === -2 || (close !== -1 && close < x)) close = text.indexOf('*/', x);
+    return close;
+  };
+  const terminatorFrom = (x: number): number => {
+    if (terminator === -2 || (terminator !== -1 && terminator < x)) {
+      const re = /[\n\r\u2028\u2029]/g;
+      re.lastIndex = x;
+      terminator = re.exec(text)?.index ?? -1;
+    }
+    return terminator;
+  };
+  let out = '';
+  let kept = 0;
+  for (let p = 0; p + 1 < text.length; ) {
+    if (text[p] === '/' && text[p + 1] === '*') {
+      const c = closeFrom(p + 2);
+      const t = terminatorFrom(p + 2);
+      if (c >= 0 && (t < 0 || t > c)) {
+        out += text.slice(kept, p);
+        p = kept = c + 2;
+        continue;
+      }
+    } else if (text[p] === '/' && text[p + 1] === '/' && terminatorFrom(p + 2) < 0) {
+      out += text.slice(kept, p);
+      kept = text.length;
+      break;
+    }
+    p++;
+  }
+  return out + text.slice(kept);
 }
 
 /**
@@ -1580,31 +1955,13 @@ export function blankCppInlineAnnotationMacros(source: string): string {
   if (!/\b(?:UMETA|UPARAM|UE_DEPRECATED)/.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = new RegExp(CPP_INLINE_ANNOTATION_RE.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
-    let i = m.index + m[0].length - 1; // index of the opening '('
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(m.index + m[0].length - 1);
+    if (end === 0) continue;
     chars ??= source.split('');
     for (let k = m.index; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
@@ -1665,7 +2022,7 @@ export function blankCudaConstructs(source: string): string {
   let out = source;
   if (out.indexOf('__') !== -1) {
     out = out
-      .replace(CUDA_LAUNCH_BOUNDS_RE, (m) => ' '.repeat(m.length))
+      .replace(CUDA_LAUNCH_BOUNDS_RE, blankKeepingLineEndings)
       .replace(CUDA_SPECIFIER_RE, (m) => ' '.repeat(m.length));
   }
   if (out.indexOf('<<<') !== -1) {
@@ -1676,7 +2033,7 @@ export function blankCudaConstructs(source: string): string {
         if (ch === 0x7b /* { */) depth++;
         else if (ch === 0x7d /* } */ && --depth < 0) return m;
       }
-      return depth === 0 ? m.replace(/[^\n]/g, ' ') : m;
+      return depth === 0 ? blankKeepingLineEndings(m) : m;
     });
   }
   return out;
@@ -1794,7 +2151,7 @@ export function flattenMidStatementConditionals(source: string): string {
   if (!source.includes('#')) return source;
   const lines = source.split('\n');
   const directive = (i: number) => /^[ \t]*#[ \t]*(\w+)/.exec(lines[i] ?? '')?.[1] ?? null;
-  const code = (i: number) => (lines[i] ?? '').replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '').trim();
+  const code = (i: number) => (lines[i] ?? '').replace(LINE_COMMENT_RE, '').replace(/\/\*.*?\*\//g, '').trim();
   let changed = false;
   const blank = (i: number) => {
     lines[i] = (lines[i] ?? '').replace(/[^\r]/g, ' ');
@@ -1848,7 +2205,7 @@ export function flattenMidStatementConditionals(source: string): string {
       if (text.includes('*/')) inBlockComment = false;
       continue;
     }
-    if (/\/\*(?!.*\*\/)/.test(text.replace(/\/\/.*$/, ''))) {
+    if (/\/\*(?!.*\*\/)/.test(text.replace(LINE_COMMENT_RE, ''))) {
       inBlockComment = true;
       const before = trimmed.split('/*')[0]!.trim();
       if (before !== '') lastCode = before;
@@ -2707,6 +3064,36 @@ export function blankCNamedVariadicDefineDots(source: string): string {
   return changed ? lines.join('\n') : source;
 }
 
+function holdsCDesignator(args: string): boolean {
+  // Match fields and simple brackets directly. Capture a second '[' in
+  // a bracket candidate before its first ']' to switch to the bounded scan.
+  const match = /(?:^|[,{(\s])(?:\.[A-Za-z_]\w*\s*=[^=]|\[[^[\]]+(?:\]\s*=[^=]|(\[))|(\[\[))/.exec(args);
+  if (!match) return false;
+  if (!(match[1] || match[2])) return true;
+
+  const candidates = /(?:^|[,{(\s])(?:\.|\[)/g;
+  const field = /\.[A-Za-z_]\w*\s*=[^=]/y;
+  const assignment = /\s*=[^=]/y;
+  let bracketSearchFrom = 0;
+  candidates.lastIndex = match.index;
+  while (candidates.test(args)) {
+    const start = candidates.lastIndex - 1;
+    if (args[start] === '.') {
+      field.lastIndex = start;
+      if (field.test(args)) return true;
+    } else if (start >= bracketSearchFrom) {
+      // Only the first eligible '[' before a ']' can give a new answer.
+      // Later '[' candidates see the same suffix, or have empty brackets.
+      const close = args.indexOf(']', start + 1);
+      bracketSearchFrom = close === -1 ? args.length : close + 1;
+      if (close <= start + 1) continue;
+      assignment.lastIndex = close + 1;
+      if (assignment.test(args)) return true;
+    }
+  }
+  return false;
+}
+
 /** C source pre-processing: neutralize `#ifdef __cplusplus` compat-guard
  * bodies (invisible to a C compiler; `extern "C" {` otherwise errors every
  * public header), blank declaration-markup macro calls and lone macro lines
@@ -2742,24 +3129,27 @@ export function blankCDesignatedMacroArgs(source: string): string {
   if (source.indexOf('=') === -1) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, false);
   let out: string[] | null = null;
   const re = /^[ \t]*([A-Z_][A-Z0-9_]*)\s*\(/gm;
+  const statementEnd = /\s*;/y;
+  let designatorMissEnd = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source))) {
     const open = m.index + m[0].length - 1;
-    let depth = 1;
-    let i = open + 1;
-    for (; i < source.length && depth > 0; i++) {
-      const c = source[i];
-      if (c === '(') depth++;
-      else if (c === ')') depth--;
-    }
-    if (depth !== 0) continue;
-    const close = i - 1;
+    const end = callEnd(open);
+    if (end === 0) continue;
+    const close = end - 1;
+    // A nested call starts after '(' (an allowed designator boundary) and
+    // closes earlier, so it cannot contain a designator missed by its parent.
+    if (close <= designatorMissEnd) continue;
+    statementEnd.lastIndex = end;
+    if (!statementEnd.test(source)) continue;
     const args = source.slice(open + 1, close);
-    // A designator at argument depth: `.name =` or `[index] =`.
-    if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) continue;
-    if (!/^\s*;/.test(source.slice(close + 1))) continue;
+    if (!holdsCDesignator(args)) {
+      designatorMissEnd = close;
+      continue;
+    }
     out ??= source.split('');
     for (let k = open + 1; k < close; k++) if (out[k] !== '\n') out[k] = ' ';
     re.lastIndex = close;

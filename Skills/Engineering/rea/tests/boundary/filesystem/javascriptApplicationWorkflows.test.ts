@@ -226,7 +226,8 @@ describe("JavaScript application comparison workflows", () => {
 
 describe("JavaScript application workflow cancellation", () => {
   it("stops resolving retained version-comparison sources when the caller cancels mid-request", () => {
-    const { left, right } = JAVASCRIPT_APPLICATION_VERSION_COMPARISON_EXAMPLE;
+    const { left, right } =
+      JAVASCRIPT_APPLICATION_VERSION_COMPARISON_EXAMPLE.input;
     const sources = [left, right];
     const controller = new AbortController();
     const reason = { request: "cancel version comparison" };
@@ -349,7 +350,7 @@ describe("historical native comparison projections", () => {
 });
 
 describe("complete comparison projections", () => {
-  it("matches rechunked modules by exact source and minified modules by structural fingerprint", async () => {
+  it("matches modules by exact source, structural fingerprint and source-map identity", async () => {
     const root = await createTestTempDirectory("rea-application-versions-");
     const fixtures = await writeVersionedJavaScriptApplicationFixtures(root);
     const [left, right] = await Promise.all([
@@ -385,6 +386,16 @@ describe("complete comparison projections", () => {
         }),
       ]),
     );
+    expect(result.items).toContainEqual(
+      expect.objectContaining({
+        node_kind: "source-module",
+        status: "changed",
+        match: expect.objectContaining({
+          basis: "source-map-identity",
+          confidence: "high",
+        }),
+      }),
+    );
     expect(result.matching.ambiguous).toBeGreaterThanOrEqual(4);
     expect(modules.filter(({ match }) => match.status === "ambiguous")).toEqual(
       expect.arrayContaining([expect.objectContaining({ status: "unknown" })]),
@@ -409,28 +420,6 @@ describe("complete comparison projections", () => {
       /module ordinals|fuzzy pairing/u,
     );
     expectComparisonItemAlgebra(result);
-  });
-
-  it("pairs source-map originals without promoting the match to exact", async () => {
-    const root = await createTestTempDirectory("rea-source-map-versions-");
-    const fixtures = await writeVersionedJavaScriptApplicationFixtures(root);
-    const [left, right] = await Promise.all([
-      analyzeFixture(fixtures.left),
-      analyzeFixture(fixtures.right),
-    ]);
-    const compared = compareApplicationVersionsEvidence({ left, right });
-    if (!compared.ok) throw compared.error;
-    const result = compared.value.result;
-    expect(result.items).toContainEqual(
-      expect.objectContaining({
-        node_kind: "source-module",
-        status: "changed",
-        match: expect.objectContaining({
-          basis: "source-map-identity",
-          confidence: "high",
-        }),
-      }),
-    );
   });
 
   it("keeps incomplete one-sided absence unknown and reports source omissions", () => {
@@ -482,7 +471,7 @@ describe("complete comparison projections", () => {
 
 describe("Application graph Evidence envelopes", () => {
   it.each(["runtime reconciliation", "managed application graph"] as const)(
-    "rejects %s result links outside the authenticated Evidence envelope",
+    "reports the first missing %s result link in result order",
     (sourceKind) => {
       const sourceResult =
         sourceKind === "runtime reconciliation"
@@ -504,16 +493,15 @@ describe("Application graph Evidence envelopes", () => {
             )
           : managedApplicationGraphResultSchema.parse(source.normalized_result);
       const extraLink = `ev_${"f".repeat(64)}`;
-      const malformed = createEvidence(
-        evidenceSubjectInput(source.subject),
-        source.provider,
-        {
+      const laterLink = `ev_${"0".repeat(64)}`;
+      const withResultLinks = (evidenceLinks: readonly string[]) =>
+        createEvidence(evidenceSubjectInput(source.subject), source.provider, {
           predicateType: source.predicate_type,
           operation: source.operation,
           parameters: source.parameters,
           result: {
             ...result,
-            evidence_links: [...result.evidence_links, extraLink],
+            evidence_links: [...evidenceLinks],
           },
           rawResult: source.raw_result,
           confidence: source.confidence,
@@ -522,8 +510,7 @@ describe("Application graph Evidence envelopes", () => {
           limitations: source.limitations,
           locations: source.locations,
           evidenceLinks: source.evidence_links,
-        },
-      );
+        });
       const workflowInput = {
         application: source,
         seed: { kind: "route" as const, value: "/not-present" },
@@ -531,9 +518,15 @@ describe("Application graph Evidence envelopes", () => {
       };
 
       expect(traceApplicationFeatureEvidence(workflowInput).ok).toBe(true);
+      const reordered = traceApplicationFeatureEvidence({
+        ...workflowInput,
+        application: withResultLinks(result.evidence_links.toReversed()),
+      });
+      expect(reordered.ok).toBe(true);
+
       const rejected = traceApplicationFeatureEvidence({
         ...workflowInput,
-        application: malformed,
+        application: withResultLinks([extraLink, laterLink, extraLink]),
       });
 
       expect(rejected).toMatchObject({
@@ -712,8 +705,6 @@ describe("JavaScript runtime reconciliation local paths", () => {
       const inspection = electronPageInspectionSchema.parse(
         original.normalized_result,
       );
-      // Keep target and script coordinates consistent so an unrelated target
-      // cannot activate the static layer after its script mapping was rejected.
       const runtime = createEvidence(
         evidenceSubjectInput(original.subject),
         original.provider,

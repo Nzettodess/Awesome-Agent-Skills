@@ -8,13 +8,20 @@ use crate::{
 use impeccable_common::Io;
 use std::time::Duration;
 
-const NOTICE: &str = "Saving to your Impeccable account needs a fresh sign-in. Run npx impeccable login to turn it on.\n";
+pub(crate) fn notice(env: &std::collections::HashMap<String, String>) -> String {
+    format!(
+        "Saving to your Impeccable account needs a fresh sign-in. Run {} to turn it on.\n",
+        crate::next_step::login_command(env)
+    )
+}
 const DEADLINE: Duration = Duration::from_secs(2);
 
 /// `within` is what is left of the caller's own wait: the check never extends it.
-pub(crate) fn offers(account: &Account, scope: &str, within: Duration) -> bool {
+/// Returns `Some(true)` when the service explicitly advertises `scope`, `Some(false)` when
+/// metadata was read and omits `scope`, or `None` when metadata could not be read in time.
+pub(crate) fn offers_checked(account: &Account, scope: &str, within: Duration) -> Option<bool> {
     if within.is_zero() {
-        return false;
+        return None;
     }
     let account = account.clone();
     let scope = scope.to_string();
@@ -22,18 +29,23 @@ pub(crate) fn offers(account: &Account, scope: &str, within: Duration) -> bool {
     // leaving an upload running after the caller stops waiting.
     crate::session::read_within(within, move || {
         oauth::metadata(&Client::with_deadline(&account, within), &account)
-            .is_ok_and(|m| offered(&m, &scope))
+            .ok()
+            .map(|m| offered(&m, &scope))
     })
-    .unwrap_or(false)
+    .flatten()
+}
+
+/// `within` is what is left of the caller's own wait: the check never extends it.
+pub(crate) fn offers(account: &Account, scope: &str, within: Duration) -> bool {
+    offers_checked(account, scope, within).unwrap_or(false)
 }
 
 /// The scopes a sign-in asks for beyond the base ones, each only while the service
 /// lists it (`oauth::scopes`).
-const OPTIONAL: [&str; 7] = [
-    oauth::HEALTH_SCOPE,
+const OPTIONAL: [&str; 6] = [
     "setup:write",
-    oauth::FOUNDATIONS_SCOPE,
     oauth::DESIGN_SCOPE,
+    oauth::DESIGN_READ_SCOPE,
     oauth::CRITIQUES_SCOPE,
     oauth::TASTE_READ_SCOPE,
     oauth::WORLDS_SCOPE,
@@ -41,10 +53,9 @@ const OPTIONAL: [&str; 7] = [
 
 fn offered(m: &oauth::Metadata, scope: &str) -> bool {
     match scope {
-        oauth::HEALTH_SCOPE => m.health,
-        oauth::FOUNDATIONS_SCOPE => m.foundations,
         oauth::TASTE_READ_SCOPE => m.taste,
         oauth::DESIGN_SCOPE => m.design,
+        oauth::DESIGN_READ_SCOPE => m.design_read,
         oauth::CRITIQUES_SCOPE => m.critiques,
         oauth::WORLDS_SCOPE => m.worlds,
         oauth::JOURNEYS_SCOPE => m.journeys,
@@ -53,23 +64,9 @@ fn offered(m: &oauth::Metadata, scope: &str) -> bool {
     }
 }
 
-fn denied_path(account: &Account, login: u64) -> std::path::PathBuf {
-    account.dir().join(format!("health-denied-{login}"))
-}
-
-/// The service refused this sign-in's health upload (403). Sign-ins from
-/// before 4.9 stored no scopes, so for health only a refusal is evidence.
-pub(crate) fn note_health_denied(account: &Account, login: u64) {
-    let _ = store::write_private(&denied_path(account, login), b"403");
-}
 
 fn holds(account: &Account, state: &State, scope: &str) -> bool {
     match scope {
-        oauth::HEALTH_SCOPE => store::read_private(&denied_path(account, state.login))
-            .ok()
-            .flatten()
-            .is_none(),
-        oauth::FOUNDATIONS_SCOPE => state.foundations,
         oauth::TASTE_READ_SCOPE => state.taste,
         "setup:write" => store::read_private(&account.dir().join("setup-grant.json"))
             .ok()
@@ -122,7 +119,7 @@ pub(crate) fn mark_shown(account: &Account, login: u64) {
     let _ = store::write_private(&notice_path(account, login), b"shown");
 }
 
-/// `scope` is absent for a health 403, which is itself enough evidence.
+/// `scope` is absent when the caller already has the service's refusal as evidence.
 /// `within` is what is left of the upload's wait; with none left the notice stays owed.
 pub(crate) fn emit(
     io: &mut Io,
@@ -159,7 +156,7 @@ pub(crate) fn emit(
     }
     // Do not print if persistence fails: this notice must be at most once.
     if store::write_private(&path, b"shown").is_ok() {
-        io.err(NOTICE);
+        io.err(&notice(&io.env));
     }
 }
 
@@ -170,7 +167,6 @@ mod tests {
     fn state(account: &Account, login: u64) -> State {
         State {
             schema: 1,
-            foundations: false,
             taste: false,
             scopes: vec![],
             issuer: account.issuer.clone(),
@@ -180,7 +176,11 @@ mod tests {
             token_endpoint: format!("{}/oauth/token", account.issuer),
             revocation_endpoint: None,
             login,
+            subject: None,
             signed_out_at: 0,
+            file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         }
     }
 
@@ -203,6 +203,7 @@ mod tests {
                     "token_endpoint":format!("{issuer}/token"),
                     "code_challenge_methods_supported":["S256"],
                     "authorization_response_iss_parameter_supported":true,
+                    "impeccable_taste_beta":false,
                     "scopes_supported":["taste:read"]
                 }).to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
@@ -214,7 +215,7 @@ mod tests {
         let (mut io, cap) = Io::captured("", home.clone(), Default::default());
         emit(&mut io, &account, 1, Some(oauth::TASTE_READ_SCOPE), DEADLINE, false);
         emit(&mut io, &account, 1, Some(oauth::TASTE_READ_SCOPE), DEADLINE, false);
-        assert_eq!(&*cap.stderr.borrow(), NOTICE.as_bytes());
+        assert_eq!(&*cap.stderr.borrow(), notice(&Default::default()).as_bytes());
         let mut granted = state(&account, 1);
         granted.taste = true;
         assert!(holds(&account, &granted, oauth::TASTE_READ_SCOPE));
@@ -237,16 +238,16 @@ mod tests {
         emit(&mut io, &account, 1, None, DEADLINE, true);
         assert!(cap.stderr.borrow().is_empty());
         emit(&mut io, &account, 1, None, DEADLINE, false);
-        assert_eq!(&*cap.stderr.borrow(), NOTICE.as_bytes());
-        // A scope-gated feature shares health's marker, without metadata I/O.
+        assert_eq!(&*cap.stderr.borrow(), notice(&Default::default()).as_bytes());
+        // A scope-gated feature shares the one marker, without metadata I/O.
         emit(&mut io, &account, 1, Some(oauth::CRITIQUES_SCOPE), DEADLINE, false);
         emit(&mut io, &account, 1, None, DEADLINE, false);
-        assert_eq!(&*cap.stderr.borrow(), NOTICE.as_bytes());
+        assert_eq!(&*cap.stderr.borrow(), notice(&Default::default()).as_bytes());
         store.write_state(&state(&account, 2)).unwrap();
         emit(&mut io, &account, 1, None, DEADLINE, false);
-        assert_eq!(&*cap.stderr.borrow(), NOTICE.as_bytes());
+        assert_eq!(&*cap.stderr.borrow(), notice(&Default::default()).as_bytes());
         emit(&mut io, &account, 2, None, DEADLINE, false);
-        assert_eq!(&*cap.stderr.borrow(), NOTICE.repeat(2).as_bytes());
+        assert_eq!(&*cap.stderr.borrow(), notice(&Default::default()).repeat(2).as_bytes());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -303,7 +304,7 @@ mod tests {
             .into_iter()
             .flat_map(|w| w.join().unwrap())
             .collect();
-        assert_eq!(output, NOTICE.as_bytes());
+        assert_eq!(output, notice(&Default::default()).as_bytes());
         std::fs::remove_dir_all(home).unwrap();
     }
 }

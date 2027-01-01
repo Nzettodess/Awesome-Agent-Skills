@@ -6,7 +6,7 @@
 //! * 7b945856: Claude agent installation (.claude/agents)
 //! * 16a218e6: home-scoped agent freshness in `check`
 //! * d2a9efb9: inferred home-rooted updates keep agentScope 'user'
-//! * 49571365 (#642): Grok project hooks rewritten to the global skill path
+//! * #1190: global hooks written to home for Claude, Codex, and Cursor
 //! * 665c51b9 (#604): Windows hook migration dedupe (separator normalization)
 //!
 //! Where the JS asserted on `node ".../hook.mjs"` command forms, the
@@ -98,14 +98,13 @@ fn create_fake_universal_bundle(root: &str, providers: &[&str]) -> String {
             })
             .to_string(),
         );
-    }
-    if providers.contains(&".grok") {
         write(
-            &format!("{bundle_root}/.grok/hooks/impeccable.json"),
-            &json!({
-                "hooks": { "PostToolUse": [{ "matcher": "Edit|Write|MultiEdit", "hooks": [{ "type": "command", "command": "node \".grok/skills/impeccable/scripts/hook.mjs\"" }] }] },
-            })
-            .to_string(),
+            &format!("{bundle_root}/.codex/agents/impeccable_finish_reviewer.toml"),
+            "name = \"impeccable_finish_reviewer\"\ndescription = \"Reviews a finished build.\"\ndeveloper_instructions = '''\nCodex reviewer body.\n'''\n",
+        );
+        write(
+            &format!("{bundle_root}/.codex/agents/impeccable_asset_producer.toml"),
+            "name = \"impeccable_asset_producer\"\ndescription = \"Produces assets.\"\ndeveloper_instructions = '''\nSee [component-review.md](../../.agents/skills/impeccable/reference/component-review.md) and run `.agents/skills/impeccable/scripts/impeccable comp-spec --crop hero`.\n'''\n",
         );
     }
     if providers.contains(&".github") {
@@ -416,6 +415,103 @@ fn claude_install_and_update_backfill_bundled_agents() {
 }
 
 #[test]
+fn codex_project_install_and_update_backfill_bundled_agents() {
+    let root = temp_root("agents-codex-project");
+    let tmp = format!("{root}/project");
+    let home = format!("{root}/home");
+    let tmpdir = format!("{root}/tmp");
+    for d in [&tmp, &home, &tmpdir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(format!("{tmp}/.git")).unwrap();
+    let bundle_root = create_fake_universal_bundle(&tmp, &[".agents"]);
+    let env = base_env(&home, &tmpdir, &bundle_root);
+    let agent_path = format!("{tmp}/.codex/agents/impeccable_finish_reviewer.toml");
+    let producer_path = format!("{tmp}/.codex/agents/impeccable_asset_producer.toml");
+
+    let r = run_cli(&["install", "-y", "--no-hooks", "--providers=codex", "--scope=project"], &tmp, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Installed Codex CLI agents into:"), "{}", r.stdout);
+    assert!(read(&agent_path).contains("Codex reviewer body."));
+    let project_producer = read(&producer_path);
+    assert!(project_producer.contains("../../.agents/skills/impeccable/reference/component-review.md"));
+    assert!(project_producer.contains("`.agents/skills/impeccable/scripts/impeccable comp-spec --crop hero`"));
+
+    let r = run_cli(&["check"], &tmp, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Skills are up to date"), "{}", r.stdout);
+
+    std::fs::remove_file(&agent_path).unwrap();
+    let r = run_cli(&["update", "-y", "--no-hooks"], &tmp, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Updated"), "{}", r.stdout);
+    assert!(r.stdout.contains("Installed Codex CLI agents into:"), "{}", r.stdout);
+    assert!(read(&agent_path).contains("Codex reviewer body."));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn codex_global_install_honors_codex_home_and_check_parity() {
+    let root = temp_root("agents-codex-global");
+    let project = format!("{root}/project");
+    let home = format!("{root}/home");
+    let tmpdir = format!("{root}/tmp");
+    let codex_home = format!("{root}/custom-codex");
+    for d in [&project, &home, &tmpdir, &codex_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(format!("{project}/.git")).unwrap();
+    let bundle_root = create_fake_universal_bundle(&root, &[".agents"]);
+    let mut env = base_env(&home, &tmpdir, &bundle_root);
+    env.insert("CODEX_HOME".into(), codex_home.clone());
+
+    let r = run_cli(&["install", "-y", "--no-hooks", "--providers=codex", "--scope=global"], &project, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let custom_agent = format!("{codex_home}/agents/impeccable_finish_reviewer.toml");
+    let custom_producer = format!("{codex_home}/agents/impeccable_asset_producer.toml");
+    assert!(read(&custom_agent).contains("Codex reviewer body."));
+    let producer_text = read(&custom_producer);
+    assert!(producer_text.contains("[component-review.md](~/.agents/skills/impeccable/reference/component-review.md)"), "{producer_text}");
+    assert!(producer_text.contains("`~/.agents/skills/impeccable/scripts/impeccable comp-spec --crop hero`"), "{producer_text}");
+    assert!(!producer_text.contains("../../.agents/skills/impeccable/"), "{producer_text}");
+    assert!(!producer_text.contains("`.agents/skills/impeccable/"), "{producer_text}");
+    assert!(!std::path::Path::new(&format!("{project}/.codex")).exists());
+    assert!(!std::path::Path::new(&format!("{home}/.codex/agents")).exists());
+
+    let r = run_cli(&["check"], &home, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Skills are up to date"), "{}", r.stdout);
+
+    let r = run_cli(&["update", "--global", "-y", "--no-hooks"], &project, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Skills are up to date"), "{}", r.stdout);
+
+    // An unrebased copy (project-relative paths in a user install) is detected
+    // as stale by `check` and repaired by `update --global`.
+    let raw_bundled_producer = read(&format!("{bundle_root}/.codex/agents/impeccable_asset_producer.toml"));
+    write(&custom_producer, &raw_bundled_producer);
+    let r = run_cli(&["check"], &home, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Updates available"), "{}", r.stdout);
+    let r = run_cli(&["update", "--global", "-y", "--no-hooks"], &project, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Updated"), "{}", r.stdout);
+    assert!(read(&custom_producer).contains("~/.agents/skills/impeccable/reference/component-review.md"));
+
+    // Deleting the custom CODEX_HOME role makes `check` report updates available
+    // and `update` restore it into CODEX_HOME/agents.
+    std::fs::remove_file(&custom_agent).unwrap();
+    let r = run_cli(&["check"], &home, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Updates available"), "{}", r.stdout);
+    let r = run_cli(&["update", "--global", "-y", "--no-hooks"], &project, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Updated"), "{}", r.stdout);
+    assert!(read(&custom_agent).contains("Codex reviewer body."));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn dsh_install_and_update_use_relocated_home_without_touching_project_skills() {
     let root = temp_root("dsh-install-update");
     let project = jsp::join(&[&root, "project"]);
@@ -670,7 +766,7 @@ fn inferred_home_rooted_updates_refresh_stale_or_missing_copilot_user_agents() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-// ─── Grok project hooks on global installs (49571365, #642) ──────────────────
+// ─── Global hook placement and retired .grok cleanup ─────────────────────────
 
 /// True when a hook manifest names this provider's launcher. The file is read
 /// as JSON so the check does not depend on how many escaping layers the host's
@@ -694,8 +790,8 @@ fn manifest_names_launcher(manifest: &str, home: &str, provider: &str) -> bool {
 }
 
 #[test]
-fn global_install_rewrites_grok_project_hooks_to_the_global_skill_path() {
-    let root = temp_root("grok-global");
+fn global_install_writes_claude_codex_and_cursor_hooks_under_home() {
+    let root = temp_root("home-hooks-install");
     let tmp = format!("{root}/project");
     let home = format!("{root}/home");
     let tmpdir = format!("{root}/tmp");
@@ -703,61 +799,91 @@ fn global_install_rewrites_grok_project_hooks_to_the_global_skill_path() {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::create_dir_all(format!("{tmp}/.git")).unwrap();
-    let bundle_root = create_fake_universal_bundle(&tmp, &[".claude", ".agents", ".cursor", ".grok"]);
+    let bundle_root = create_fake_universal_bundle(&tmp, &[".claude", ".agents", ".cursor"]);
     let env = base_env(&home, &tmpdir, &bundle_root);
 
     let r = run_cli(
-        &["install", "-y", "--providers=claude,codex,cursor,grok", "--scope=global"],
+        &["install", "-y", "--providers=claude,codex,cursor", "--scope=global"],
         &tmp,
         &env,
     );
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
     assert!(
-        r.stdout.contains("Installed impeccable into: .claude, .agents, .cursor, .grok (global)"),
+        r.stdout.contains("Installed impeccable into: .claude, .agents, .cursor (global)"),
         "{}",
         r.stdout
     );
-    for provider in [".claude", ".agents", ".cursor", ".grok"] {
+    for provider in [".claude", ".agents", ".cursor"] {
         assert!(std::path::Path::new(&format!("{home}/{provider}/skills/impeccable/SKILL.md")).exists());
         assert!(!std::path::Path::new(&format!("{tmp}/{provider}/skills/impeccable/SKILL.md")).exists());
     }
-    // Launcher-era adaptation: the JS asserted the rewritten hook.mjs path;
-    // the engine writes the launcher form pointing at the same global root.
     assert!(manifest_names_launcher(&format!("{home}/.claude/settings.json"), &home, ".claude"));
     assert!(!std::path::Path::new(&format!("{home}/.claude/settings.local.json")).exists());
-    // #1190: Codex, Cursor and Grok load a global hook from home, so that is
+    // #1190: Codex and Cursor load a global hook from home, so that is
     // where a global install puts it, and the project gets none of them.
     assert!(manifest_names_launcher(&format!("{home}/.codex/hooks.json"), &home, ".agents"));
     assert!(manifest_names_launcher(&format!("{home}/.cursor/hooks.json"), &home, ".cursor"));
-    for rel in [".codex", ".cursor", ".grok"] {
+    for rel in [".codex", ".cursor"] {
         assert!(!std::path::Path::new(&format!("{tmp}/{rel}")).exists(), "{rel} written into the project");
     }
     let shown = |p: &str| if cfg!(windows) { p.to_string() } else { p.replacen(&home, "~", 1) };
     assert!(
         r.stdout.contains(&format!(
-            "Installed hooks into: {}, {}, {}, {}",
+            "Installed hooks into: {}, {}, {}",
             shown(&jsp::join(&[&home, ".claude", "settings.json"])),
             shown(&jsp::join(&[&home, ".codex", "hooks.json"])),
             shown(&jsp::join(&[&home, ".cursor", "hooks.json"])),
-            shown(&jsp::join(&[&home, ".grok", "hooks", "impeccable.json"])),
         )),
         "{}",
         r.stdout
     );
-    let grok_manifest = format!("{home}/.grok/hooks/impeccable.json");
-    let grok_hooks = read(&grok_manifest);
-    assert!(
-        manifest_names_launcher(&grok_manifest, &home, ".grok"),
-        "grok hook not rewritten to the global skill path: {grok_hooks}"
-    );
-    assert!(
-        !grok_hooks.contains("\\\".grok/skills/impeccable/scripts/hook.mjs\\\"") && !grok_hooks.contains("hook.mjs"),
-        "grok hook still points at the project-relative bundle command: {grok_hooks}"
-    );
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// #1190 end to end: a global install moves the Codex, Cursor and Grok hooks
+#[test]
+fn update_removes_retired_grok_install() {
+    let root = temp_root("retired-grok-update");
+    let project = format!("{root}/project");
+    let home = format!("{root}/home");
+    let tmpdir = format!("{root}/tmp");
+    for d in [&project, &home, &tmpdir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(format!("{project}/.git")).unwrap();
+    let bundle_root = create_fake_universal_bundle(&project, &[".claude"]);
+    let env = base_env(&home, &tmpdir, &bundle_root);
+
+    // Seed a retired project `.grok` install alongside a user file and user hook.
+    write(&format!("{project}/.grok/skills/impeccable/SKILL.md"), "---\nname: impeccable\n---\n");
+    write(&format!("{project}/.grok/agents/impeccable-documenter.md"), "# documenter\n");
+    write(&format!("{project}/.grok/user-note.txt"), "keep me\n");
+    write(
+        &format!("{project}/.grok/hooks/impeccable.json"),
+        &json!({
+            "hooks": {
+                "PostToolUse": [
+                    { "matcher": "Edit|Write|MultiEdit", "hooks": [{ "type": "command", "command": "\".grok/skills/impeccable/scripts/impeccable\" hook" }] },
+                    { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo user" }] }
+                ]
+            }
+        })
+        .to_string(),
+    );
+
+    // Case 1: `.grok` is the only install -> `update` cleans it up and exits 0.
+    let r = run_cli(&["update", "-y"], &project, &env);
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("Removed retired .grok install"), "{}", r.stdout);
+    assert!(!std::path::Path::new(&format!("{project}/.grok/skills/impeccable")).exists());
+    assert!(!std::path::Path::new(&format!("{project}/.grok/agents/impeccable-documenter.md")).exists());
+    assert_eq!(read(&format!("{project}/.grok/user-note.txt")), "keep me\n");
+    let hooks_after = read(&format!("{project}/.grok/hooks/impeccable.json"));
+    assert!(!hooks_after.contains("impeccable"), "{hooks_after}");
+    assert!(hooks_after.contains("echo user"), "{hooks_after}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// #1190 end to end: a global install moves the Codex and Cursor hooks
 /// that an older global install left in the project to home, keeping the
 /// user's own project entries, and leaves Copilot's in the project. A repeat
 /// install from another project with such leftovers, home hooks already
@@ -774,10 +900,10 @@ fn global_install_moves_project_hooks_home_without_duplicates() {
     }
     std::fs::create_dir_all(format!("{project}/.git")).unwrap();
     std::fs::create_dir_all(format!("{other}/.git")).unwrap();
-    let bundle_root = create_fake_universal_bundle(&project, &[".agents", ".cursor", ".grok", ".github"]);
+    let bundle_root = create_fake_universal_bundle(&project, &[".agents", ".cursor", ".github"]);
     // The shipped manifests, so the home hooks count as wired.
     for target in impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS {
-        let rel = match target.provider { ".agents" => ".codex/hooks.json", ".cursor" => ".cursor/hooks.json", ".grok" => ".grok/hooks/impeccable.json", _ => continue };
+        let rel = match target.provider { ".agents" => ".codex/hooks.json", ".cursor" => ".cursor/hooks.json", _ => continue };
         write(&format!("{bundle_root}/{rel}"), &(target.manifest)().to_string());
     }
     let env = base_env(&home, &tmpdir, &bundle_root);
@@ -792,18 +918,17 @@ fn global_install_moves_project_hooks_home_without_duplicates() {
         write(&format!("{dir}/.codex/hooks.json"), &json!({ "hooks": { "PostToolUse": [{ "matcher": "Edit|Write|apply_patch", "hooks": [{ "type": "command", "command": format!("[ ! -f '{codex}' ] || '{codex}' hook") }] }] } }).to_string());
     };
     leftovers(&project);
-    let args = ["install", "-y", "--providers=codex,cursor,grok,github", "--scope=global"];
+    let args = ["install", "-y", "--providers=codex,cursor,github", "--scope=global"];
 
     let r = run_cli(&args, &project, &env);
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
-    for (manifest, provider) in [("{home}/.codex/hooks.json", ".agents"), ("{home}/.cursor/hooks.json", ".cursor"), ("{home}/.grok/hooks/impeccable.json", ".grok")] {
+    for (manifest, provider) in [("{home}/.codex/hooks.json", ".agents"), ("{home}/.cursor/hooks.json", ".cursor")] {
         let manifest = manifest.replace("{home}", &home);
         assert!(manifest_names_launcher(&manifest, &home, provider), "{manifest}");
     }
     let cursor_after: Value = serde_json::from_str(&read(&format!("{project}/.cursor/hooks.json"))).unwrap();
     assert_eq!(cursor_after, json!({ "version": 1, "hooks": { "postToolUse": [{ "command": "./format.sh" }] } }));
     assert!(!std::path::Path::new(&format!("{project}/.codex/hooks.json")).exists());
-    assert!(!std::path::Path::new(&format!("{project}/.grok")).exists());
     // Copilot's hook stays in the repo, naming the .github skill (each OS
     // spells the launcher path its own way, so compare with one separator).
     let copilot = read(&format!("{project}/.github/hooks/impeccable.json")).replace("\\\\", "/").replace('\\', "/");
@@ -828,7 +953,7 @@ fn global_install_moves_project_hooks_home_without_duplicates() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// A repeat Global install over a home Codex/Cursor/Grok manifest that still
+/// A repeat Global install over a home Codex/Cursor manifest that still
 /// holds a dead `node .../hook.mjs` entry (PR #1378 review): the marker alone
 /// is not an installed hook, so the home manifest is rewritten to the current
 /// launcher command, and the user's own entries in it stay.
@@ -842,13 +967,13 @@ fn repeat_global_install_rewrites_a_legacy_home_hook() {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::create_dir_all(format!("{project}/.git")).unwrap();
-    let bundle_root = create_fake_universal_bundle(&project, &[".agents", ".cursor", ".grok"]);
+    let bundle_root = create_fake_universal_bundle(&project, &[".agents", ".cursor"]);
     for target in impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS {
-        let rel = match target.provider { ".agents" => ".codex/hooks.json", ".cursor" => ".cursor/hooks.json", ".grok" => ".grok/hooks/impeccable.json", _ => continue };
+        let rel = match target.provider { ".agents" => ".codex/hooks.json", ".cursor" => ".cursor/hooks.json", _ => continue };
         write(&format!("{bundle_root}/{rel}"), &(target.manifest)().to_string());
     }
     let env = base_env(&home, &tmpdir, &bundle_root);
-    let args = ["install", "-y", "--providers=codex,cursor,grok", "--scope=global"];
+    let args = ["install", "-y", "--providers=codex,cursor", "--scope=global"];
     let r = run_cli(&args, &project, &env);
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
 
@@ -859,12 +984,11 @@ fn repeat_global_install_rewrites_a_legacy_home_hook() {
         "SessionStart": [{ "hooks": [{ "type": "command", "command": "./hello.sh" }] }],
     } }).to_string());
     write(&format!("{home}/.cursor/hooks.json"), &json!({ "version": 1, "hooks": { "preToolUse": [{ "command": legacy(".cursor", "hook-before-edit.mjs") }] } }).to_string());
-    write(&format!("{home}/.grok/hooks/impeccable.json"), &json!({ "hooks": { "PostToolUse": [{ "matcher": "Edit|Write|MultiEdit", "hooks": [{ "type": "command", "command": legacy(".grok", "hook.mjs") }] }] } }).to_string());
 
     let r = run_cli(&args, &project, &env);
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
     assert!(r.stdout.contains("Installed hooks into:"), "{}", r.stdout);
-    for (rel, provider) in [(".codex/hooks.json", ".agents"), (".cursor/hooks.json", ".cursor"), (".grok/hooks/impeccable.json", ".grok")] {
+    for (rel, provider) in [(".codex/hooks.json", ".agents"), (".cursor/hooks.json", ".cursor")] {
         let manifest = format!("{home}/{rel}");
         let text = read(&manifest);
         assert!(!text.contains(".mjs"), "legacy home hook survived: {text}");

@@ -1,3 +1,5 @@
+import datetime
+
 import pytest
 
 from rendercv.exception import RenderCVUserValidationError, RenderCVValidationError
@@ -237,9 +239,11 @@ def test_non_string_and_special_name_extras_render_literal_fallback(
     ("entry", "template_name", "main_column", "processed_literal"),
     [
         (
-            "      - title: T\n"
-            "        authors: [A]\n"
-            "        url: https://example.com/path\n",
+            (
+                "      - title: T\n"
+                "        authors: [A]\n"
+                "        url: https://example.com/path\n"
+            ),
             "publication_entry",
             "TITLE AUTHORS URL",
             r'T A #link("https://example.com/path")[example.com\/path]',
@@ -279,3 +283,61 @@ def test_declared_special_fields_keep_normal_processing(
     typst = render_entry_with_template(entry, template_name, main_column)
 
     assert processed_literal in typst
+
+
+@pytest.mark.parametrize(
+    ("cv", "author"),
+    [("  headline: A\n", ""), ("  name: ''\n", ""), ("  name: '  '\n", "  ")],
+)
+def test_cv_without_a_name_has_a_clean_footer_and_pdf_title(
+    cv: str, author: str
+) -> None:
+    _, model = build_rendercv_dictionary_and_model("cv:\n" + cv)
+    typst = render_full_template(model, "typst")
+    assert f'  name: "{author}",\n' in typst
+    assert '  title: "CV",\n' in typst
+    assert (
+        "  footer: context { [#emph[#str(here().page())\\/"
+        "#str(counter(page).final().first())]] },\n" in typst
+    )
+
+
+def test_engineeringresumes_theme_shows_no_top_note() -> None:
+    _, model = build_rendercv_dictionary_and_model(
+        BASE + "design:\n  theme: engineeringresumes\n"
+    )
+    assert model.design.page.show_top_note is False
+    assert "  page-show-top-note: false,\n" in render_full_template(model, "typst")
+
+
+def entry_running_to_present(current_date: str, start_date: str) -> str:
+    """A CV with its own current date and one entry from a start date to present."""
+    return (
+        BASE
+        + "  sections:\n"
+        + "    experience:\n"
+        + "      - company: A\n"
+        + "        position: B\n"
+        + f"        start_date: {start_date}\n"
+        + "        end_date: present\n"
+        + "settings:\n"
+        + f"  current_date: {current_date}\n"
+    )
+
+
+def test_entry_after_the_cvs_own_current_date_is_a_validation_error() -> None:
+    errors = get_validation_errors(entry_running_to_present("2020-01-01", "2024-01"))
+
+    assert any(
+        error.type == "rendercv_start_date_after_end_date"
+        and error.schema_location == ("cv", "sections", "experience", "0")
+        for error in errors
+    )
+
+
+def test_entry_before_the_cvs_own_current_date_is_valid() -> None:
+    _, model = build_rendercv_dictionary_and_model(
+        entry_running_to_present("2099-01-01", "2050-01")
+    )
+
+    assert model.settings.current_date == datetime.date(2099, 1, 1)

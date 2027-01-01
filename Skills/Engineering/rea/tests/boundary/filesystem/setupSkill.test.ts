@@ -17,7 +17,10 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import {
+  createTestTempDirectory,
+  writeTestFileWithMode,
+} from "../../fixtures/temporaryDirectory.js";
 
 import {
   canonicalSkillNeedsInstall,
@@ -39,10 +42,8 @@ import { SkillFilePublication } from "../../../src/application/SkillFilePublicat
 import { z } from "zod";
 import { skillReferenceIssues } from "../../../scripts/lib/docs-facts.mjs";
 
-/** The host whose skill locations these tests exercise. */
 const testPlatform = process.platform;
 
-/** Setup's skill selection on the tested host, without extra settings. */
 const destinationsOf = (home: string, clientIds: readonly string[]) =>
   skillDestinations(home, clientIds, {}, testPlatform);
 const installSkill = (home: string, clientIds: readonly string[]) =>
@@ -60,13 +61,11 @@ describe("managed skill file read boundary", () => {
     await symlink(target, link);
     await writeFile(oversized, "larger than limit");
 
-    // Windows has no O_NOFOLLOW, so the post-open name recheck refuses the link.
     await expect(readSkillFile(link)).rejects.toMatchObject(
       process.platform === "win32"
         ? { name: "NonRegularFileReadError", path: link, code: "ENOTFILE" }
         : { name: "RejectedRegularFileSymlink", path: link, code: "ELOOP" },
     );
-    // "larger than limit" is 17 bytes.
     await expect(readSkillFile(oversized, undefined, 4)).rejects.toMatchObject({
       name: "SkillFileTooLargeError",
       path: oversized,
@@ -285,8 +284,8 @@ describe("canonical skill transaction", () => {
     const original = "operator-owned manifest bytes\n";
     const secondOriginal = "operator-owned reference bytes\n";
     await mkdir(dirname(connection), { recursive: true });
-    await writeFile(manifest, original, { mode: 0o640 });
-    await writeFile(connection, secondOriginal, { mode: 0o644 });
+    await writeTestFileWithMode(manifest, original, 0o640);
+    await writeTestFileWithMode(connection, secondOriginal, 0o644);
     const writes: string[] = [];
     let backups = 0;
     const operations: SkillInstallFileOperations = {
@@ -341,8 +340,8 @@ describe("canonical skill transaction", () => {
     const firstBackup = `${native}.rea.backup`;
     const recovery = `${firstBackup}.${createHash("sha256").update(originalNative).digest("hex")}.recovery`;
     await mkdir(dirname(native), { recursive: true });
-    await writeFile(manifest, "old manifest\n", { mode: 0o640 });
-    await writeFile(connection, "old connection\n", { mode: 0o644 });
+    await writeTestFileWithMode(manifest, "old manifest\n", 0o640);
+    await writeTestFileWithMode(connection, "old connection\n", 0o644);
     await writeFile(native, originalNative, { mode: 0o600 });
     await writeFile(firstBackup, historical);
     const operations: SkillInstallFileOperations = {
@@ -562,7 +561,7 @@ describe("canonical skill transaction", () => {
     await mkdir(dirname(destination), { recursive: true });
     await mkdir(dirname(nativeGuide), { recursive: true });
     await mkdir(dirname(sibling), { recursive: true });
-    await writeFile(destination, "stale managed skill\n", { mode: 0o640 });
+    await writeTestFileWithMode(destination, "stale managed skill\n", 0o640);
     await writeFile(nativeGuide, "stale filesystem-write permission grant\n");
     await writeFile(sibling, "unrelated skill\n");
 
@@ -594,6 +593,7 @@ describe("canonical skill transaction", () => {
     for (const reference of [
       "connection-and-recovery.md",
       "native-and-artifacts.md",
+      "vb6-native-ocx.md",
       "javascript-applications.md",
       "android-applications.md",
       "runtime-observation.md",
@@ -641,6 +641,7 @@ describe("canonical skill transaction", () => {
       "references/javascript-applications.md",
       "references/native-and-artifacts.md",
       "references/runtime-observation.md",
+      "references/vb6-native-ocx.md",
     ];
     const records = await Promise.all(
       paths.map(async (path) => {

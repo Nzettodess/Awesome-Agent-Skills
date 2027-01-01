@@ -15,13 +15,15 @@ import {
 import { parseExactJson } from "../../../src/domain/exactJsonNumber.js";
 import { runReaderHere } from "../../../src/desktop/TaskReaderProcess.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { processHasStopped } from "../../support/process/observePosixProcess.js";
+import {
+  processHasStopped,
+  waitForPosixProcessStopped,
+} from "../../support/process/observePosixProcess.js";
 
 const execute = promisify(execFile);
 const NOTE = "Documents/today.txt";
 const SECRET = "control-token-secret";
 
-/** A fake app's headless mode: it reports what it was given, then changes the file it read. */
 const REPORTING_APP = String.raw`
 import json, os, sys
 path = sys.argv[1]
@@ -35,7 +37,6 @@ print("REA " + json.dumps({
 print("App quit")
 `;
 
-/** A computer's home with the note in it and the fake app beside it. */
 const computer = async () => {
   const root = await createTestTempDirectory("reader-runner-");
   const home = join(root, "home");
@@ -46,7 +47,6 @@ const computer = async () => {
   return { home, app };
 };
 
-/** Run the runner as computer-exec runs it in the session: the session's environment, its control token included. */
 const run = async (home: string, reader: DesktopTaskReader, path?: string) => {
   const [python = "", ...rest] = readerCommand(reader, path);
   const { stdout } = await execute(python, rest, {
@@ -109,11 +109,9 @@ it("runs the reader on a private copy of the file in a fresh home, without the d
   expect(copy.endsWith("/today.txt")).toBe(true);
   expect(copy.startsWith(home)).toBe(false);
   expect(report.stdin).toBe(`open ${copy}`);
-  // The copy and the fresh home are siblings in the runner's own folder.
   expect(String(report.home).startsWith(dirname(dirname(copy)))).toBe(true);
   expect(String(report.config).startsWith(String(report.home))).toBe(true);
   expect(report.cwd).toBe(dirname(copy));
-  // The reader changed only its copy, which is gone with its folder.
   expect(await readFile(join(home, NOTE), "utf8")).toBe("milk\neggs\n");
   await expect(access(dirname(dirname(copy)))).rejects.toMatchObject({
     code: "ENOENT",
@@ -382,7 +380,9 @@ it("stops a reader past its timeout, with the processes it started", async () =>
       argv: [
         "sh",
         "-c",
-        `(sleep 3; touch "${home}/late") & echo 'REA x'; sleep 30; : {file}`,
+        '(sleep 3; : > "$1/late") & echo "$!" > "$1/child"; echo "REA x"; sleep 30; : {file}',
+        "sh",
+        home,
       ],
       output: "lines",
       timeout_s: 1,
@@ -390,7 +390,9 @@ it("stops a reader past its timeout, with the processes it started", async () =>
   );
   expect(view?.error).toContain("ran past its 1 s");
   expect(Date.now() - started).toBeLessThan(10_000);
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  const child = Number(await readFile(join(home, "child"), "utf8"));
+  expect(child).toBeGreaterThan(0);
+  await waitForPosixProcessStopped(child);
   await expect(access(join(home, "late"))).rejects.toMatchObject({
     code: "ENOENT",
   });
@@ -442,7 +444,6 @@ it("stops the reader, the processes it started and its folder when the export is
       {
         id: "stuck",
         file: NOTE,
-        // Python, not the system's sleep, whose environment macOS withholds from the run token sweep.
         argv: [
           "python3",
           "-c",

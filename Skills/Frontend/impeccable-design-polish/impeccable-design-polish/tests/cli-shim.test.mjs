@@ -56,10 +56,18 @@ let requests = [];
 let server;
 let base;
 let responseStatus = 200;
+/** Per-path `{ status, body }` answers for cases that serve more than one asset. */
+let routes = new Map();
 
 before(async () => {
   server = http.createServer((req, res) => {
     requests.push(req.url);
+    const route = routes.get(req.url);
+    if (route) {
+      res.writeHead(route.status ?? 200);
+      res.end(route.body ?? '');
+      return;
+    }
     if (req.url === ASSET_PATH) {
       if (responseStatus !== 200) { res.writeHead(responseStatus); res.end(); return; }
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
@@ -75,7 +83,7 @@ before(async () => {
 
 after(() => new Promise((resolve) => server.close(resolve)));
 
-beforeEach(() => { requests = []; responseStatus = 200; });
+beforeEach(() => { requests = []; responseStatus = 200; routes = new Map(); });
 
 /**
  * A throwaway copy of the shim at `<tmp>/cli/bin/cli.js`, with the repo's
@@ -264,14 +272,113 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
     assert.equal(fs.readFileSync(path.join(res.home, 'bin', VERSION, 'impeccable.exe.verified'), 'utf8').trim(), `${DIGEST} ${PAYLOAD.length}`);
   });
 
+  const onWindowsArm = `--import=data:text/javascript,${encodeURIComponent("Object.defineProperty(process,'platform',{value:'win32'});Object.defineProperty(process,'arch',{value:'arm64'});")}`;
+  const ARM_ASSET = 'impeccable-windows-arm64.exe';
+  const X64_ASSET = 'impeccable-windows-x64.exe';
+  const ARM_PATH = `/engine-v${VERSION}/${ARM_ASSET}`;
+  const X64_PATH = `/engine-v${VERSION}/${X64_ASSET}`;
+  const runArm = (line, options) => runShim(['hi'], { line, exe: 'impeccable.exe', nodeOptions: onWindowsArm, ...options });
+  const exeEntries = [path.join(VERSION, 'impeccable.exe'), path.join(VERSION, 'impeccable.exe.verified')];
+  // Distinct bytes, so a digest checked or stamped for the wrong asset shows.
+  const X64_PAYLOAD = Buffer.from('#!/bin/sh\necho "x64-fake-engine $*"\n');
+  const X64_DIGEST = createHash('sha256').update(X64_PAYLOAD).digest('hex');
+  const X64_STAMP = `${X64_DIGEST} ${X64_PAYLOAD.length}`;
+  const readStamp = (home) => fs.readFileSync(path.join(home, 'bin', VERSION, 'impeccable.exe.verified'), 'utf8').trim();
+  const WRONG = Buffer.from('#!/bin/sh\necho "tampered"\n');
+
+  it('downloads the x64 engine on Windows on ARM when the manifest has no arm64 line', async () => {
+    routes.set(X64_PATH, { body: X64_PAYLOAD });
+    const res = await runArm(`${VERSION} ${X64_ASSET} ${X64_DIGEST}`);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /x64-fake-engine hi/);
+    assert.deepEqual(requests, [X64_PATH], 'no arm64 request without an arm64 line');
+    assert.deepEqual(cacheEntries(res.home), exeEntries);
+    assert.equal(readStamp(res.home), X64_STAMP);
+    const again = await run(path.join(res.home, 'cli', 'bin', 'cli.js'), ['again'], {
+      ...process.env, IMPECCABLE_HOME: res.home, IMPECCABLE_DOWNLOAD_BASE: base, IMPECCABLE_BIN: '', NODE_OPTIONS: onWindowsArm,
+    });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /x64-fake-engine again/);
+    assert.deepEqual(requests, [X64_PATH], 'the cached x64 engine is reused');
+  });
+
+  const bothLines = `${VERSION} ${ARM_ASSET} ${DIGEST}\n${VERSION} ${X64_ASSET} ${X64_DIGEST}`;
+
+  it('prefers the native arm64 engine when the manifest has both', async () => {
+    routes.set(ARM_PATH, { body: PAYLOAD });
+    routes.set(X64_PATH, { body: PAYLOAD });
+    const res = await runArm(bothLines);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(requests, [ARM_PATH]);
+  });
+
+  for (const status of [404, 503]) {
+    it(`falls back to x64 when the arm64 asset answers ${status}`, async () => {
+      routes.set(ARM_PATH, { status });
+      routes.set(X64_PATH, { body: X64_PAYLOAD });
+      const res = await runArm(bothLines);
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout, /x64-fake-engine hi/);
+      assert.equal(readStamp(res.home), X64_STAMP);
+      assert.equal(res.stderr, '', 'a recovered download says nothing');
+      assert.deepEqual(requests, [ARM_PATH, X64_PATH]);
+    });
+  }
+
+  it('does not fall back when the arm64 bytes fail verification', async () => {
+    routes.set(ARM_PATH, { body: WRONG });
+    routes.set(X64_PATH, { body: PAYLOAD });
+    const res = await runArm(bothLines);
+    assert.equal(res.status, 127);
+    assert.match(res.stderr, /checksum mismatch downloading .*windows-arm64/);
+    assert.deepEqual(requests, [ARM_PATH]);
+    assert.deepEqual(cacheEntries(res.home), []);
+  });
+
+  it('refuses x64 bytes that fail verification on Windows on ARM', async () => {
+    routes.set(X64_PATH, { body: WRONG });
+    const res = await runArm(`${VERSION} ${X64_ASSET} ${X64_DIGEST}`);
+    assert.equal(res.status, 127);
+    assert.match(res.stderr, /checksum mismatch downloading .*windows-x64/);
+    assert.deepEqual(cacheEntries(res.home), []);
+  });
+
+  it('reports one outage when neither Windows asset can be fetched', async () => {
+    routes.set(ARM_PATH, { status: 503 });
+    routes.set(X64_PATH, { status: 503 });
+    const res = await runArm(bothLines);
+    assert.equal(res.status, 127);
+    assert.equal(res.stderr.match(/could not download engine/g)?.length, 1, res.stderr);
+    assert.deepEqual(requests, [ARM_PATH, X64_PATH]);
+    assert.deepEqual(cacheEntries(res.home), []);
+  });
+
   it('answers --version and -v from its own package.json without touching a binary', async () => {
-    const expected = JSON.parse(fs.readFileSync(PKG_PATH, 'utf-8')).version;
+    const expected = `impeccable ${JSON.parse(fs.readFileSync(PKG_PATH, 'utf-8')).version} (engine ${VERSION})`;
     for (const args of [['--version'], ['-v'], ['--version', 'extra']]) {
       const flag = args.join(' ');
       const res = await runShim(args);
       assert.equal(res.status, 0, `${flag} exits 0`);
       assert.equal(res.stdout, `${expected}\n`);
       assert.deepEqual(requests, [], 'no download was attempted');
+    }
+  });
+
+  it('names itself npx impeccable@latest, never a version, on the beta tag or not', async () => {
+    for (const publishConfig of [{ tag: 'beta' }, undefined]) {
+      const { dir, shim } = stageShim();
+      const pkgFile = path.join(dir, 'package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+      delete pkg.publishConfig;
+      if (publishConfig) pkg.publishConfig = publishConfig;
+      fs.writeFileSync(pkgFile, JSON.stringify(pkg));
+      const bin = path.join(dir, 'echo-self');
+      fs.writeFileSync(bin, '#!/bin/sh\necho "self=$IMPECCABLE_SELF"\n', { mode: 0o755 });
+      const env = { ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base, IMPECCABLE_BIN: bin };
+      delete env.IMPECCABLE_SELF;
+      const res = await run(shim, ['x'], env);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), 'self=npx impeccable@latest');
     }
   });
 
@@ -286,6 +393,78 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
     assert.match(res.stdout, /preinstalled hi/);
     assert.deepEqual(requests, []);
     assert.deepEqual(cacheEntries(dir), []);
+  });
+
+  it('fails closed when IMPECCABLE_BIN is set but missing or not executable', async () => {
+    const { dir, shim } = stageShim();
+    const pkgDir = path.join(dir, 'node_modules', PLATFORM_PKG);
+    fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      `${JSON.stringify({ name: PLATFORM_PKG, version: VERSION }, null, 2)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'bin', 'impeccable'),
+      '#!/bin/sh\necho "fallback-platform-ran"\n',
+      { mode: 0o755 },
+    );
+    const nonExec = path.join(dir, 'not-executable');
+    fs.writeFileSync(nonExec, '#!/bin/sh\necho nope\n', { mode: 0o644 });
+    for (const bad of [path.join(dir, 'missing-bin'), nonExec]) {
+      const res = await run(shim, ['hi'], {
+        ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base, IMPECCABLE_BIN: bad,
+      });
+      assert.equal(res.status, 127, `${bad}: ${res.stderr}`);
+      assert.equal(res.stdout, '', `${bad}: must not fall back to platform package`);
+      assert.match(res.stderr, /IMPECCABLE_BIN.*refusing to fall back/);
+      assert.deepEqual(requests, [], 'no download attempted');
+    }
+  });
+
+  it('fails closed without recursing when IMPECCABLE_BIN points to the npm shim, a symlink to it, or a wrapper calling it', async () => {
+    const { dir, shim } = stageShim();
+    fs.chmodSync(shim, 0o755);
+    const symlinkBin = path.join(dir, 'impeccable-link');
+    fs.symlinkSync(shim, symlinkBin);
+    const wrapperBin = path.join(dir, 'impeccable-wrapper');
+    fs.writeFileSync(wrapperBin, `#!/bin/sh\nexec "${process.execPath}" "${shim}" "$@"\n`, { mode: 0o755 });
+
+    const runBounded = (args, env, timeoutMs = 5000) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [shim, ...args], { env, detached: true });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        }
+      }, timeoutMs);
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('error', (err) => { clearTimeout(timer); reject(err); });
+      child.on('close', (status, signal) => {
+        clearTimeout(timer);
+        resolve({ status, signal, timedOut, stdout, stderr });
+      });
+    });
+
+    for (const target of [shim, symlinkBin, wrapperBin]) {
+      const env = {
+        ...process.env,
+        IMPECCABLE_HOME: dir,
+        IMPECCABLE_DOWNLOAD_BASE: base,
+        IMPECCABLE_BIN: target,
+      };
+      delete env.IMPECCABLE_SHIM_DEPTH;
+      const res = await runBounded(['engine-probe'], env);
+      assert.equal(res.timedOut, false, `${target}: recursion test hit deadline (process group killed)`);
+      assert.equal(res.signal, null, `${target}: exited via signal ${res.signal}`);
+      assert.equal(res.status, 127, `${target}: ${res.stderr}`);
+      assert.equal(res.stdout, '', `${target}: must not fall back`);
+      assert.match(res.stderr, /IMPECCABLE_BIN.*npm CLI shim.*refusing to fall back/, `${target}: ${res.stderr}`);
+      assert.deepEqual(requests, [], 'no download attempted');
+    }
   });
 
   // The precedence the download cases above depend on being absent: with the
@@ -312,5 +491,69 @@ describe('npm shim download verification', { skip: process.platform === 'win32' 
     assert.match(res.stdout, /from-platform-package hi/);
     assert.deepEqual(requests, []);
     assert.deepEqual(cacheEntries(dir), []);
+  });
+
+  it('seeds the verified user cache from a platform package whose digest matches the manifest', async () => {
+    const { dir, shim } = stageShim();
+    const pkgDir = path.join(dir, 'node_modules', PLATFORM_PKG);
+    fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      `${JSON.stringify({ name: PLATFORM_PKG, version: VERSION }, null, 2)}\n`,
+    );
+    fs.writeFileSync(path.join(pkgDir, 'bin', 'impeccable'), PAYLOAD, { mode: 0o755 });
+    const env = { ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base };
+    delete env.IMPECCABLE_BIN;
+    const res = await run(shim, ['hi'], env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /fake-engine hi/);
+    assert.deepEqual(requests, []);
+    const cached = path.join(dir, 'bin', VERSION, 'impeccable');
+    assert.deepEqual(fs.readFileSync(cached), PAYLOAD);
+    assert.equal(fs.readFileSync(`${cached}.verified`, 'utf8'), `${DIGEST} ${PAYLOAD.length}\n`);
+  });
+
+  it('repairs a non-executable 0644 platform package binary in place without downloading', async () => {
+    const { dir, shim } = stageShim();
+    const pkgDir = path.join(dir, 'node_modules', PLATFORM_PKG);
+    fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      `${JSON.stringify({ name: PLATFORM_PKG, version: VERSION }, null, 2)}\n`,
+    );
+    const binPath = path.join(pkgDir, 'bin', 'impeccable');
+    fs.writeFileSync(binPath, '#!/bin/sh\necho "repaired-platform-package $*"\n', { mode: 0o644 });
+    const env = { ...process.env, IMPECCABLE_HOME: dir, IMPECCABLE_DOWNLOAD_BASE: base };
+    delete env.IMPECCABLE_BIN;
+    const res = await run(shim, ['hi'], env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /repaired-platform-package hi/);
+    assert.equal(fs.statSync(binPath).mode & 0o111, 0o111, 'platform binary repaired to executable');
+    assert.deepEqual(requests, []);
+  });
+
+  it('falls back to the verified 0755 user cache when a 0644 platform binary cannot be chmodded', async () => {
+    const { dir, shim } = stageShim();
+    const pkgDir = path.join(dir, 'node_modules', PLATFORM_PKG);
+    fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      `${JSON.stringify({ name: PLATFORM_PKG, version: VERSION }, null, 2)}\n`,
+    );
+    const binPath = path.join(pkgDir, 'bin', 'impeccable');
+    fs.writeFileSync(binPath, PAYLOAD, { mode: 0o644 });
+    const mock = "import fs from 'node:fs'; fs.chmodSync = () => { const e = new Error('EROFS'); e.code = 'EROFS'; throw e; };";
+    const env = {
+      ...process.env,
+      IMPECCABLE_HOME: dir,
+      IMPECCABLE_DOWNLOAD_BASE: base,
+      NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(mock)}`,
+    };
+    delete env.IMPECCABLE_BIN;
+    const res = await run(shim, ['hi'], env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /fake-engine hi/);
+    assert.deepEqual(requests, [], 'cache seeded from package without network');
+    assert.equal(fs.statSync(path.join(dir, 'bin', VERSION, 'impeccable')).mode & 0o111, 0o111);
   });
 });

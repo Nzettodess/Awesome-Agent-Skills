@@ -20,7 +20,7 @@ use crate::{Flow, R};
 const SUBCOMMAND_HELP: &[(&str, &str)] = &[
     (
         "install",
-        "Usage: impeccable install [options]\n\nInstall compiled Impeccable skills into project or user-level harness folders.\n\nOptions:\n  -y, --yes              Accept detected defaults without prompting\n  --providers=<names>    Comma-separated harnesses to install\n  --scope=<scope>        Install scope: project or global\n  --project              Install into the current project\n  --user, --global       Install at the user level\n  --no-hooks             Install skills without provider hook manifests\n  --force                Replace an existing installation\n  --channel=<name>       Release channel to follow and save: stable or beta\n  -h, --help             Show this help message",
+        "Usage: impeccable install [options]\n\nInstall compiled Impeccable skills into project or user-level harness folders.\n\nOptions:\n  -y, --yes              Accept detected defaults without prompting\n  --providers=<names>    Comma-separated harnesses to install\n  --scope=<scope>        Install scope: project or global\n  --project              Install into the current project\n  --user, --global       Install at the user level\n  --no-hooks             Install skills without provider hook manifests\n  --trust-hooks          Auto-enable/trust user-level hooks across harnesses\n  --force                Replace an existing installation\n  --channel=<name>       Release channel to follow and save: stable or beta\n  -h, --help             Show this help message",
     ),
     (
         "link",
@@ -28,7 +28,7 @@ const SUBCOMMAND_HELP: &[(&str, &str)] = &[
     ),
     (
         "update",
-        "Usage: impeccable update [options]\n\nUpdate an existing Impeccable skill installation.\n\nOptions:\n  -y, --yes              Accept detected defaults without prompting\n  --providers=<names>    Comma-separated harnesses to update\n  --scope=<scope>        Update scope: project or global\n  --project              Update the current project installation\n  --user, --global       Update the user-level installation\n  --no-hooks             Update skills without changing hook manifests\n  --force                Replace installed skill files\n  --channel=<name>       Release channel to follow and save: stable or beta\n  -h, --help             Show this help message",
+        "Usage: impeccable update [options]\n\nUpdate an existing Impeccable skill installation.\n\nOptions:\n  -y, --yes              Accept detected defaults without prompting\n  --providers=<names>    Comma-separated harnesses to update\n  --scope=<scope>        Update scope: project or global\n  --project              Update the current project installation\n  --user, --global       Update the user-level installation\n  --no-hooks             Update skills without changing hook manifests\n  --trust-hooks          Auto-enable/trust user-level hooks across harnesses\n  --force                Replace installed skill files\n  --channel=<name>       Release channel to follow and save: stable or beta\n  -h, --help             Show this help message",
     ),
     (
         "check",
@@ -521,6 +521,25 @@ fn decide_hook_install(sys: &Sys, prompt: &mut Prompt, io: &mut Io, root: &str, 
     if targets.is_empty() {
         return Ok(false);
     }
+    if user_scope {
+        // A global hook lands in the agents' user settings, outside any project. Only a yes to
+        // that counts: `-y` from the person, or an answer at the terminal now. A project's earlier
+        // consent, or a hook an older version put there, never stands in for it, and a run
+        // nobody is watching leaves the user settings as they are. A "no" always counts.
+        if hook_manifest::get_hook_consent(root).as_deref() == Some("declined") {
+            return Ok(false);
+        }
+        if yes {
+            return Ok(true);
+        }
+        if !prompt.stdin_tty {
+            io.out(USER_HOOK_SKIPPED);
+            return Ok(false);
+        }
+        io.out(USER_HOOK_EXPLAINER);
+        let ans = prompt.ask(io, "Install the design hook in your agents' user settings? (Y/n) ")?;
+        return Ok(!(ans == "n" || ans == "no"));
+    }
     match hook_manifest::get_hook_consent(root).as_deref() {
         Some("declined") => return Ok(false),
         Some("accepted") => return Ok(true),
@@ -537,7 +556,10 @@ fn decide_hook_install(sys: &Sys, prompt: &mut Prompt, io: &mut Io, root: &str, 
     if targets.iter().all(installed) {
         return Ok(true);
     }
-    if yes || !prompt.stdin_tty {
+    if yes {
+        return Ok(true);
+    }
+    if !prompt.stdin_tty {
         return Ok(true);
     }
     io.out(HOOK_EXPLAINER);
@@ -547,11 +569,17 @@ fn decide_hook_install(sys: &Sys, prompt: &mut Prompt, io: &mut Io, root: &str, 
     Ok(accepted)
 }
 
+/// The explainer for a global install: its hook goes in the agents' user settings.
+const USER_HOOK_EXPLAINER: &str = "\nImpeccable can install a design hook for all your projects. It checks UI files\nafter your agent edits them and feeds the findings back to the agent. It is\nwritten into your agents' user settings (such as ~/.claude/settings.json),\noutside this project. Change it later with /impeccable hooks on|off.\n";
+
+/// What a global install without a terminal or `-y` says instead of writing user settings.
+const USER_HOOK_SKIPPED: &str = "\nSkipped the design hook: for all your projects it is written into your agents'\nuser settings, outside this project, so it waits for a yes. Run this install at a\nterminal, or add -y to accept it.\n";
+
 /// Update's hook self-heal (triage E8, and the retired Cursor gate): repairs
 /// the manifests at `hook_root` against the skill at `skill_root`. In user
 /// scope those differ (project manifests, home skill), and the home manifests
 /// are repaired as well, since that is where a global install writes the
-/// Cursor, Codex and Grok hooks (#1190). They are repaired, never pruned: a
+/// Cursor and Codex hooks (#1190). They are repaired, never pruned: a
 /// home manifest is global, so removing its entry would drop the hook from
 /// every other project. A stale project copy is pruned only once the home
 /// hook is written (`prune_duplicate_home_hooks`); until then a home and a
@@ -741,8 +769,15 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
     apply_channel_flag(&mut sys, flags, io)?;
     let force = has_flag(flags, "--force");
     let yes = has_flag(flags, "-y") || has_flag(flags, "--yes");
+    // `--ask-user-hooks` (login's own install): yes to everything but the hooks in the agents'
+    // user settings, on the fresh path and the already-installed one alike.
+    let hooks_yes = yes && !has_flag(flags, "--ask-user-hooks");
     let install_hooks = !has_flag(flags, "--no-hooks");
     let project_root = sys.find_project_root();
+    // A "project" at the home folder is the agents' user settings, and Hermes keeps its plugin in
+    // its user home even on a project install: either way the hook is asked for as a global one
+    // is, never written by a run nobody is watching.
+    let home_project = std::fs::canonicalize(&project_root).ok().is_some_and(|p| std::fs::canonicalize(&sys.home).ok().is_some_and(|h| h == p));
     if !yes {
         print_install_intro(&prompt, io);
     }
@@ -775,7 +810,7 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
         let linked_targets = sys.find_linked_providers(&install_root, &selected_installed, scope_opt);
         let copy_targets: Vec<&'static str> = selected_installed.iter().copied().filter(|p| !linked_targets.contains(p)).collect();
         let hook_targets: Vec<&'static str> = selected_installed.iter().chain(missing_selected_targets.iter()).copied().collect();
-        let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &hook_targets, yes, scope == Scope::User)?;
+        let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &hook_targets, hooks_yes, scope == Scope::User || home_project || hook_targets.contains(&".hermes"))?;
         let mut bundle_dir: Option<String> = None;
         let outcome: Result<(), String> = (|| {
             if !linked_targets.is_empty() {
@@ -854,7 +889,7 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
             }
 
             let written_hook_targets = if !missing_hook_targets.is_empty() {
-                copy_provider_hooks(&sys, &bdir, &hook_root, &missing_hook_targets, false, Some(&install_root), None)?
+                copy_provider_hooks(&sys, &bdir, &hook_root, &missing_hook_targets, false, Some(&install_root), None, scope_opt)?
             } else {
                 Vec::new()
             };
@@ -865,7 +900,12 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
             // It runs before the duplicate cleanup below, as `update` does, so a
             // stale project manifest it retargets at the home skill is then
             // pruned rather than left as a second home hook.
-            hook_manifest::repair_stale_hook_manifests(&sys, &hook_root, &hook_targets, Some(&install_root))?;
+            // Not where the person just held back the hook in their agents' user settings: a
+            // repair there could bring a dead hook back to life without their yes.
+            let user_settings = scope == Scope::User || home_project || hook_targets.contains(&".hermes");
+            if want_hooks || !user_settings {
+                hook_manifest::repair_stale_hook_manifests(&sys, &hook_root, &hook_targets, Some(&install_root))?;
+            }
             // A repeat user-scope install whose user hook is already current
             // never sends Claude through copy_provider_hooks, so the
             // duplicate-hook cleanup that function ends with runs here as well.
@@ -877,7 +917,7 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
             if want_hooks && scope == Scope::User && hook_targets.contains(&".agent") {
                 hook_manifest::prune_dead_project_antigravity_hook(&sys, &install_root, &hook_root)?;
             }
-            // The same for Codex, Cursor and Grok, whose global hook is in
+            // The same for Codex and Cursor, whose global hook is in
             // home (#1190): a project an older global install wrote a
             // manifest into loses only that stale copy.
             if want_hooks && scope == Scope::User {
@@ -916,7 +956,7 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
         return Err(Flow::Exit(1));
     }
 
-    let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &targets, yes, scope == Scope::User)?;
+    let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &targets, hooks_yes, scope == Scope::User || home_project || targets.contains(&".hermes"))?;
 
     // A person at a terminal watches it download in place (impeccable_common::steps); anything else the plain line.
     let steps = impeccable_common::steps::Steps::new(io);
@@ -943,7 +983,7 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
         let agents = bundle::copy_provider_agents(&sys, &bundle_dir, &install_root, &targets, scope_opt)?;
         bundle::copy_provider_commands(&sys, &bundle_dir, &install_root, &targets, scope_opt);
         let hooks = if want_hooks {
-            copy_provider_hooks(&sys, &bundle_dir, &hook_root, &targets, force, Some(&install_root), None)?
+            copy_provider_hooks(&sys, &bundle_dir, &hook_root, &targets, force, Some(&install_root), None, scope_opt)?
         } else {
             Vec::new()
         };
@@ -1008,7 +1048,7 @@ fn name_global_copy(sys: &Sys, io: &mut Io, root: &str, scope: Scope, targets: &
 fn global_copy_line(project: bool, provider: &str, global: Option<String>, here: Option<String>) -> Option<String> {
     let (global, here) = (global?, here?);
     (project && global != here).then(|| format!(
-        "\n{} also has Impeccable {global} installed for all projects and may use it instead of {here}. Update it with: npx impeccable update --user --providers={}",
+        "\n{} also has Impeccable {global} installed for all projects and may use it instead of {here}. Update it with: npx impeccable update --user --providers={} --yes",
         provider_display_name(provider),
         provider_input_name(provider)
     ))
@@ -1048,6 +1088,20 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
 
     let target = sys.resolve_update_target(&project_root, explicit_scope, only.as_deref());
     let Some(target) = target else {
+        let home_rooted = sys.is_home_dir(&project_root);
+        let mut removed_grok = false;
+        if only.is_none() {
+            if explicit_scope != Some(Scope::User) && !home_rooted {
+                removed_grok |= hook_manifest::prune_retired_grok_install(&project_root).unwrap_or(false);
+            }
+            if explicit_scope != Some(Scope::Project) {
+                removed_grok |= hook_manifest::prune_retired_grok_install(&home).unwrap_or(false);
+            }
+        }
+        if removed_grok {
+            out(io, "Removed retired .grok install (Grok Build TUI is no longer supported).");
+            return Err(Flow::Exit(0));
+        }
         match explicit_scope {
             Some(scope) => {
                 let where_ = if scope == Scope::User {
@@ -1059,7 +1113,6 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
             }
             None => out(io, "No impeccable skill folders found in this project or at the user level."),
         }
-        let home_rooted = sys.is_home_dir(&project_root);
         if codex_in_scope && explicit_scope != Some(Scope::User) && !home_rooted {
             note_unmanaged_codex_skill(&sys, io, &project_root, false, false, &[]);
         }
@@ -1104,7 +1157,7 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         .map(|(_, dir)| util::realpath(&dir).unwrap_or(dir))
         .collect();
     // Hook manifests follow install's placement: a user-scope install writes
-    // the Claude, Codex, Cursor and Grok hooks under home and the rest
+    // the Claude, Codex and Cursor hooks under home and the rest
     // (Copilot, Gemini) into the project, against the home skill root
     // (`copy_provider_hooks` picks each destination). `hook_root` is that
     // project, where consent is read and the project manifests are repaired.
@@ -1116,6 +1169,23 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         out(io, &format!("Linked skills found in: {}", linked_providers.join(", ")));
         out(io, "Update the source checkout with `git submodule update --remote`, then rerun `npx impeccable link --source=.impeccable` if new skills are added.");
         if copy_providers.is_empty() {
+            if only.is_none() {
+                let cleanup: Result<bool, String> = (|| {
+                    let mut removed = hook_manifest::prune_retired_grok_install(&root)?;
+                    if hook_root != root {
+                        removed |= hook_manifest::prune_retired_grok_install(&hook_root)?;
+                    }
+                    Ok(removed)
+                })();
+                match cleanup {
+                    Ok(true) => out(io, "Removed retired .grok install (Grok Build TUI is no longer supported)."),
+                    Ok(false) => {}
+                    Err(e) => {
+                        err(io, &format!("Update failed: {}", util::with_write_denied_advice(&e)));
+                        return Err(Flow::Exit(1));
+                    }
+                }
+            }
             return Err(Flow::Exit(0));
         }
         out(io, &format!("Continuing with copied installs in: {}\n", copy_providers.join(", ")));
@@ -1139,23 +1209,33 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         }
     };
     if up_to_date {
-        let outcome: R<(Vec<String>, bool)> = (|| {
+        let outcome: R<(Vec<String>, bool, bool)> = (|| {
             // Repair any stale pre-launcher (`node .../hook.mjs`) manifest a v3
             // install left behind, regardless of hook consent (triage E8).
             repair_update_hook_manifests(&sys, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
             let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &copy_providers, yes, scope == Some(Scope::User))?;
             let hook_targets = if want_hooks {
-                copy_provider_hooks(&sys, &tmp_dir, &hook_root, &copy_providers, force, Some(&root), Some(&project_root)).map_err(Flow::Throw)?
+                copy_provider_hooks(&sys, &tmp_dir, &hook_root, &copy_providers, force, Some(&root), Some(&project_root), scope).map_err(Flow::Throw)?
             } else {
                 Vec::new()
             };
-            Ok((hook_targets, want_hooks))
+            let mut removed_grok = false;
+            if only.is_none() {
+                removed_grok |= hook_manifest::prune_retired_grok_install(&root).map_err(Flow::Throw)?;
+                if hook_root != root {
+                    removed_grok |= hook_manifest::prune_retired_grok_install(&hook_root).map_err(Flow::Throw)?;
+                }
+            }
+            Ok((hook_targets, want_hooks, removed_grok))
         })();
         util::rm_rf(&tmp_dir);
         return match outcome {
-            Ok((hook_targets, want_hooks)) => {
+            Ok((hook_targets, want_hooks, removed_grok)) => {
                 let v = providers.iter().find_map(|p| sys.provider_skills_version(&root, p, scope));
                 out(io, &format!("Skills are up to date{}.", version_suffix(&v)));
+                if removed_grok {
+                    out(io, "Removed retired .grok install (Grok Build TUI is no longer supported).");
+                }
                 report_hook_targets(&sys, io, &hook_targets, if want_hooks { &copy_providers } else { &[] });
                 if codex_in_scope {
                     note_unmanaged_codex_skill(&sys, io, &root, user_root, has_agents, &managed);
@@ -1184,6 +1264,32 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
     out(io, &format!("Found skills in: {}", copy_providers.join(", ")));
 
     if !yes {
+        if !prompt.stdin_tty {
+            util::rm_rf(&tmp_dir);
+            let mut retry = String::from("npx impeccable update");
+            match scope {
+                Some(Scope::User) => retry.push_str(" --user"),
+                Some(Scope::Project) => retry.push_str(" --project"),
+                None => {}
+            }
+            if let Some(p) = get_flag_value(flags, "--providers") {
+                retry.push_str(&format!(" --providers={p}"));
+            }
+            if let Some(c) = get_flag_value(flags, "--channel") {
+                retry.push_str(&format!(" --channel={c}"));
+            }
+            if !install_hooks {
+                retry.push_str(" --no-hooks");
+            }
+            retry.push_str(" --yes");
+            err(
+                io,
+                &format!(
+                    "Cannot prompt for confirmation because stdin is not a TTY. Re-run with `{retry}`."
+                ),
+            );
+            return Err(Flow::Exit(1));
+        }
         let ans = prompt.ask(io, &format!("Update skills in {} provider folder(s)? (Y/n) ", copy_providers.len()))?;
         if ans == "n" || ans == "no" {
             util::rm_rf(&tmp_dir);
@@ -1206,10 +1312,19 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         repair_update_hook_manifests(&sys, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
         let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &providers, yes, scope == Some(Scope::User))?;
         let hook_targets = if want_hooks {
-            copy_provider_hooks(&sys, &tmp_dir, &hook_root, &providers, force, Some(&root), Some(&project_root)).map_err(Flow::Throw)?
+            copy_provider_hooks(&sys, &tmp_dir, &hook_root, &providers, force, Some(&root), Some(&project_root), scope).map_err(Flow::Throw)?
         } else {
             Vec::new()
         };
+        if only.is_none() {
+            let mut removed_grok = hook_manifest::prune_retired_grok_install(&root).map_err(Flow::Throw)?;
+            if hook_root != root {
+                removed_grok |= hook_manifest::prune_retired_grok_install(&hook_root).map_err(Flow::Throw)?;
+            }
+            if removed_grok {
+                out(io, "Removed retired .grok install (Grok Build TUI is no longer supported).");
+            }
+        }
         util::rm_rf(&tmp_dir);
         // The updated providers' version, not the first copy in any folder (`--providers`).
         let v = providers.iter().find_map(|p| sys.provider_skills_version(&root, p, scope));
@@ -1312,6 +1427,78 @@ mod offline_install_tests {
         let (code, stdout, stderr) = run(fx, &[("IMPECCABLE_BUNDLE_PATH", &bundle)]);
         assert_eq!(code, 0, "seed install failed.\nstdout:\n{stdout}\nstderr:\n{stderr}");
         Some(format!("{}/.claude/skills/impeccable/SKILL.md", fx.project))
+    }
+
+    /// A local bundle with one skill, so install stays off the network.
+    fn local_bundle(fx: &Fixture) -> Option<String> {
+        let (os, arch) = platform_tag()?;
+        let bundle = format!("{}/bundle", fx.root);
+        let skill = format!("{bundle}/.claude/skills/impeccable");
+        std::fs::create_dir_all(format!("{skill}/scripts/bin/{os}-{arch}")).unwrap();
+        std::fs::write(format!("{skill}/SKILL.md"), "---\nname: impeccable\nversion: 9.9.9\n---\n# impeccable\n").unwrap();
+        std::fs::write(format!("{skill}/scripts/bin/{os}-{arch}/impeccable"), "#!/bin/sh\nexit 0\n").unwrap();
+        Some(bundle)
+    }
+
+    #[test]
+    fn a_global_install_nobody_is_watching_leaves_the_agents_user_settings_alone() {
+        // Catches: a global install run without a terminal or -y writing the design hook into
+        // the agents' user settings, outside the project, with no one asked.
+        let fx = fixture("global-hook-unattended");
+        let Some(bundle) = local_bundle(&fx) else { return };
+        let home = fx.env["HOME"].clone();
+        std::fs::create_dir_all(format!("{home}/.claude")).unwrap();
+        let (code, stdout, stderr) =
+            run_args(&fx, &["install", "--providers=claude", "--scope=user"], &[("IMPECCABLE_BUNDLE_PATH", &bundle)]);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("Skipped the design hook"), "{stdout}");
+        assert!(!std::path::Path::new(&format!("{home}/.claude/settings.json")).exists(), "user settings were written");
+        assert!(std::path::Path::new(&format!("{home}/.claude/skills/impeccable/SKILL.md")).exists(), "the chosen global skill install still happens");
+
+        // A project's earlier yes to its own hook is not a yes to the user settings.
+        crate::hook_manifest::set_hook_consent(&fx.project, "accepted").unwrap();
+        let (code, stdout, _) =
+            run_args(&fx, &["install", "--force", "--providers=claude", "--scope=user"], &[("IMPECCABLE_BUNDLE_PATH", &bundle)]);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("Skipped the design hook"), "{stdout}");
+        assert!(!std::path::Path::new(&format!("{home}/.claude/settings.json")).exists(), "project consent opened the user settings");
+    }
+
+    #[test]
+    fn logins_own_first_install_never_answers_for_the_agents_user_settings() {
+        // Catches: login's internal -y on a fresh install counting as a yes to the design hook
+        // in the agents' user settings.
+        let fx = fixture("login-first-install");
+        let Some(bundle) = local_bundle(&fx) else { return };
+        let home = fx.env["HOME"].clone();
+        std::fs::create_dir_all(format!("{home}/.claude")).unwrap();
+        let (code, stdout, stderr) = run_args(
+            &fx,
+            &["install", "-y", "--user", "--ask-user-hooks", "--providers=claude"],
+            &[("IMPECCABLE_BUNDLE_PATH", &bundle)],
+        );
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("Skipped the design hook"), "{stdout}");
+        assert!(!std::path::Path::new(&format!("{home}/.claude/settings.json")).exists(), "user settings were written");
+    }
+
+    #[test]
+    fn a_project_install_at_the_home_folder_asks_like_a_global_one() {
+        // Catches: a "project" install run from the home folder writing the design hook into the
+        // agents' user settings with no one asked, because there the project is home.
+        let fx = fixture("home-as-project");
+        let Some(bundle) = local_bundle(&fx) else { return };
+        let home = fx.env["HOME"].clone();
+        std::fs::create_dir_all(format!("{home}/.claude")).unwrap();
+        let mut env = fx.env.clone();
+        env.insert("IMPECCABLE_BUNDLE_PATH".into(), bundle);
+        let (mut io, captured) = impeccable_common::Io::captured("", PathBuf::from(&home), env);
+        let args: Vec<String> = ["install", "--providers=claude", "--scope=project"].iter().map(|a| a.to_string()).collect();
+        let code = crate::run(&args, &mut io);
+        let stdout = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
+        assert_eq!(code, 0, "{stdout}");
+        assert!(stdout.contains("Skipped the design hook"), "{stdout}");
+        assert!(!std::path::Path::new(&format!("{home}/.claude/settings.json")).exists(), "user settings were written");
     }
 
     #[test]
@@ -1428,6 +1615,30 @@ mod offline_install_tests {
         assert!(stderr.starts_with(&format!("Download failed: EACCES: permission denied, open '{zip}'")), "{stderr}");
         assert!(!stderr.contains("blocked writing") && !stderr.contains("sandbox"), "{stderr}");
     }
+
+    #[test]
+    fn non_tty_update_without_yes_fails_fast_and_names_yes() {
+        let fx = fixture("non-tty-update");
+        let Some(skill_md) = install_existing(&fx) else { return };
+        let before = std::fs::read(&skill_md).unwrap();
+        let bundle = format!("{}/bundle", fx.root);
+        std::fs::write(format!("{bundle}/.claude/skills/impeccable/NEW.md"), "new\n").unwrap();
+
+        let (code, stdout, stderr) = run_args(
+            &fx,
+            &["update", "--project", "--providers=claude", "--no-hooks"],
+            &[("IMPECCABLE_BUNDLE_PATH", &bundle)],
+        );
+        assert_eq!(code, 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stderr.contains("stdin is not a TTY"), "{stderr}");
+        assert!(
+            stderr.contains("npx impeccable update --project --providers=claude --no-hooks --yes"),
+            "{stderr}"
+        );
+        assert!(!stdout.contains("Update skills in"), "must not print confirmation prompt when non-TTY:\n{stdout}");
+        assert_eq!(std::fs::read(&skill_md).unwrap(), before, "existing skill must remain untouched");
+        assert!(!std::path::Path::new(&format!("{}/.claude/skills/impeccable/NEW.md", fx.project)).exists());
+    }
 }
 
 #[cfg(test)]
@@ -1441,11 +1652,50 @@ mod global_copy_tests {
         let v = |s: &str| Some(s.to_string());
         let line = global_copy_line(true, ".agents", v("4.8.0"), v("4.9.1")).unwrap();
         assert!(
-            line.contains("Codex CLI") && line.contains("4.8.0") && line.contains("npx impeccable update --user --providers=codex"),
+            line.contains("Codex CLI")
+                && line.contains("4.8.0")
+                && line.contains("npx impeccable update --user --providers=codex --yes"),
             "{line}"
         );
         assert_eq!(global_copy_line(true, ".claude", v("4.9.1"), v("4.9.1")), None);
         assert_eq!(global_copy_line(false, ".claude", v("4.8.0"), v("4.9.1")), None);
         assert_eq!(global_copy_line(true, ".claude", None, v("4.9.1")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_only_update_still_prunes_retired_grok_when_unscoped() {
+        let base = std::env::temp_dir().join(format!("imp-linked-grok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("proj");
+        let home = base.join("home");
+        let source_skill = base.join("src/impeccable");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join(".claude/skills")).unwrap();
+        std::fs::create_dir_all(project.join(".grok/skills/impeccable")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&source_skill).unwrap();
+        std::fs::write(source_skill.join("SKILL.md"), "---\nname: impeccable\n---\n").unwrap();
+        std::fs::write(project.join(".grok/skills/impeccable/SKILL.md"), "---\nname: impeccable\n---\n").unwrap();
+        std::os::unix::fs::symlink(&source_skill, project.join(".claude/skills/impeccable")).unwrap();
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+
+        // Scoped to --providers=claude keeps .grok untouched.
+        let (mut io_scoped, _) = impeccable_common::Io::captured("", project.clone(), env.clone());
+        let code_scoped = crate::run(&["update".into(), "--project".into(), "--providers=claude".into(), "-y".into()], &mut io_scoped);
+        assert_eq!(code_scoped, 0);
+        assert!(project.join(".grok/skills/impeccable").exists());
+
+        // Unscoped update on linked-only install still prunes retired .grok.
+        let (mut io, cap) = impeccable_common::Io::captured("", project.clone(), env);
+        let code = crate::run(&["update".into(), "--project".into(), "-y".into()], &mut io);
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8_lossy(&cap.stdout.borrow()).into_owned();
+        assert!(stdout.contains("Removed retired .grok install"), "{stdout}");
+        assert!(!project.join(".grok/skills/impeccable").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

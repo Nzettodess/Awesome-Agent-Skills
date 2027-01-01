@@ -1,11 +1,11 @@
-"""Tests for tui.py, opencode_ui.py - UI modules."""
+"""Tests for ui/ - UI modules."""
 
 from io import StringIO
 
 import pytest
 from rich.console import Console
 
-from reverse_api.tui import (
+from reverse_api.ui.terminal import (
     TOOL_COLORS,
     TOOL_ICONS,
     ClaudeUI,
@@ -343,6 +343,7 @@ class TestGetModelChoices:
         """Includes Opus model."""
         values = [c["value"] for c in get_model_choices()]
         assert "claude-opus-4-6" in values
+        assert "claude-opus-5-6" in values and "claude-sonnet-5-6" in values
 
 
 class TestAgentTextIsNotMarkup:
@@ -376,14 +377,14 @@ class TestAgentTextIsNotMarkup:
         assert self.TRICKY in console.file.getvalue()
 
     def test_session_header(self):
-        from reverse_api.tui import print_session_header
+        from reverse_api.ui.terminal import print_session_header
 
         console = self._console()
         print_session_header(console, "run1", self.TRICKY)
         assert self.TRICKY in console.file.getvalue()
 
     def test_opencode_ui(self):
-        from reverse_api.opencode_ui import OpenCodeUI
+        from reverse_api.ui.opencode import OpenCodeUI
 
         console = self._console()
         ui = OpenCodeUI(console=console)

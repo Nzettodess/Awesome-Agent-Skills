@@ -163,14 +163,18 @@ fn main() {
     // Swift grammar — vendored C (fifth vendored-grammar-C language): the
     // crates.io tree-sitter-swift 0.7.4 tarball's src/ (#3212), the same
     // sources the vendored wasm is built from (swift checklist §Grammar prep),
-    // with docs/grammars/tree-sitter-swift.patch applied to scanner.c: its
+    // with docs/grammars/tree-sitter-swift.patch applied. To scanner.c: its
     // out-of-memory report uses stdio, which a wasm parser lacks, and it
     // carries upstream's 0c5444e4 (in no release yet): a directive word at
     // the end of the input or before a NUL made the scanner read past the end
-    // of the word's string; both are built from one scanner. (0.7.4 also carries
+    // of the word's string; both are built from one scanner. And to two rules
+    // of grammar.json, from which parser.c is generated: a backslash before a
+    // carriage return is an escape, as one before a line feed is, and a regex
+    // literal over several lines may open before one too. (0.7.4 also carries
     // the `1ULL << FAKE_TRY_BANG` fix the previous patch added for MSVC's
     // `try!`.)
     //   parser.c  1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08
+    //   parser.c  88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f (generated from the patched grammar.json)
     //   scanner.c b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1
     //   scanner.c c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5 (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
@@ -188,19 +192,24 @@ fn main() {
     println!("cargo:rerun-if-changed=grammars/swift");
 
     // Ruby grammar — vendored C. The crates.io tree-sitter-ruby 0.23.1
-    // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c taken from
+    // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c based on
     // upstream commit ad907a69da0c8a4f7a943a7fe012712208da6dee ("scanner: fix
     // heredoc serialization buffer overflows", in no release yet): 0.23.1
     // stores an open heredoc's word length in one byte, so a word of 256
     // characters or more fails the scanner's assertion when its state is
-    // restored, and the process aborts. The patch is
-    // docs/grammars/tree-sitter-ruby.patch, and
+    // restored, and the process aborts. Local changes match Unicode end words
+    // and read nested heredocs before the enclosing body resumes. Plain quoted
+    // markers preserve leading whitespace. Literal hashes do not hide the
+    // following interpolation. Empty quoted markers close on blank lines.
+    // Bounded lookahead verifies oversized standalone Unicode markers.
+    // The patch is docs/grammars/tree-sitter-ruby.patch, and
     // src/extraction/wasm/tree-sitter-ruby.wasm is built from the same files
     // (docs/grammars/tree-sitter-ruby.md). parser.c and tree_sitter/ are the
     // tarball's, unchanged (ABI 14):
     //   parser.c  4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15
     //   scanner.c e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58 (0.23.1's)
-    //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's, as vendored)
+    //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's)
+    //   scanner.c 45a1a8aa17c01b98be4f02659e058707817d025775c6ad7b65f05f3b81ffa4cd (as vendored)
     // Flags crib the tarball's own bindings/rust/build.rs (c11,
     // -Wno-unused-value). parser.c is ~15 MB.
     let mut ruby = c_build();
@@ -364,8 +373,15 @@ fn main() {
     //   cfquery/src/scanner.c  95a1baf363785e205e9b3198bbbdba56b3bac766ae08aa2856b7e964b6cb9280 (patched)
     //   common/scanner.h       03d59ea0b8891effe7b29d9f9c913338a21ae377687da437dd00e3b18f91bbc7 (upstream's)
     //   common/tag.h           2a68876866d9e73ddbc0d921572e1f23e1784ea3c002f72d1c56f0fc5e5a2753 (upstream's)
+    // The tag grammar (cfml), which only the CFML document reader parses with
+    // (src/doc/cfml.rs), is the same tag's cfml/src unpatched (the patch
+    // touches the cfquery scanner only): the bytes
+    // src/extraction/wasm/tree-sitter-cfml.wasm is built from. Upstream's
+    // cfml/src/tag.c only includes common/tag.h and is not compiled.
+    //   cfml/src/parser.c      144307659e8f88f89dc2ee4f54ebea2c3100fc4048244d80875af2b8d9ba79ad (upstream's)
+    //   cfml/src/scanner.c     d908e93380b7c692fd7e7b972961e582f238cc717330f001c3d4d9b40979853e (upstream's)
     // The scanners are compiled through cg_cfscript_scanner.c /
-    // cg_cfquery_scanner.c, which include cg_wctype.h and then the scanner
+    // cg_cfquery_scanner.c / cg_cfml_scanner.c, which include cg_wctype.h and then the scanner
     // unchanged: the wide-character functions the scanners call answer from
     // tables taken from the wasm runtime (web-tree-sitter 0.25.10's musl), not
     // from the platform's C library, which classifies non-ASCII characters
@@ -374,6 +390,7 @@ fn main() {
     for (lang, scanner) in [
         ("cfscript", "grammars/cfml/cg_cfscript_scanner.c"),
         ("cfquery", "grammars/cfml/cg_cfquery_scanner.c"),
+        ("cfml", "grammars/cfml/cg_cfml_scanner.c"),
     ] {
         let mut cf = c_build();
         cf.include(format!("grammars/cfml/{lang}/src"));

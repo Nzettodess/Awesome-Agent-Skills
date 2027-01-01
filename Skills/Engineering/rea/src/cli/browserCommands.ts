@@ -1,9 +1,9 @@
+import { semanticPrecisionDefaultsText } from "../domain/javascript/javascriptSemanticPrecision.js";
 import { deliverCliAnalysisEvidence } from "./analysisEvidenceDelivery.js";
 
 import type { CliInstance } from "./types.js";
 
 import { browserCliError } from "./browserCliError.js";
-import { createBrowserObservationProvider } from "../composition/browserObservation.js";
 import {
   analyzeWebBundle,
   inspectWebPage,
@@ -22,12 +22,12 @@ import { registerContractCommand } from "./contractCommand.js";
 import { BROWSER_TOOL_CONTRACTS } from "../contracts/browserToolContracts.js";
 import {
   browserTargetProjection,
+  createCliBrowserProvider,
   observeThroughBrowser,
 } from "./browserContractCommands.js";
 
 import { cliProgressReporter } from "./cliProgress.js";
 
-/** Register CLI equivalents of the passive browser MCP tools. */
 export const registerBrowserCommands = (
   cli: CliInstance,
   logger: Logger,
@@ -89,7 +89,6 @@ export const registerBrowserCommands = (
       evidenceDelivery: true,
     },
     async (input, { signal, delivery }) => {
-      // Delivery fields select the reply; the capture takes the rest.
       const parsed = inspectWebPageInputSchema.safeParse(input);
       if (!parsed.success)
         return browserCliError(
@@ -99,7 +98,7 @@ export const registerBrowserCommands = (
             input,
           ),
         );
-      const provider = createBrowserObservationProvider();
+      const provider = await createCliBrowserProvider();
       return deliverCliAnalysisEvidence({
         ...delivery!,
         run: () => inspectWebPage(provider, parsed.data, { signal }),
@@ -140,7 +139,6 @@ export const registerBrowserCommands = (
     observeThroughBrowser(observeSession, (provider, input, options) =>
       observeWebSession(provider, input, {
         ...options,
-        // Report the armed observation on stderr, as MCP does.
         progress: cliProgressReporter,
       }),
     ),
@@ -185,11 +183,11 @@ const registerBundleAnalysis = (
           description: "Observation duration in milliseconds",
         },
         semantic_precision: {
-          description:
-            "Inline JSON or JSON file of semantic_precision evaluator budgets for each inert script.",
+          description: `Inline JSON or JSON file of semantic_precision evaluator budgets for each inert script. Defaults: ${semanticPrecisionDefaultsText}.`,
         },
         fetch_source_maps: {
-          description: "Fetch source maps referenced by captured scripts",
+          description:
+            "Fetch source maps referenced by captured scripts. Required when setting source map byte or decoder limits.",
         },
         view: {
           description:
@@ -208,7 +206,6 @@ const registerBundleAnalysis = (
       },
     },
     async (input, { signal, delivery }) => {
-      // Delivery fields select the reply; the analysis takes the rest.
       const parsed = analyzeWebBundleInputSchema.safeParse(input);
       if (!parsed.success)
         return browserCliError(
@@ -218,7 +215,7 @@ const registerBundleAnalysis = (
             input,
           ),
         );
-      const provider = createBrowserObservationProvider(undefined, environment);
+      const provider = await createCliBrowserProvider(environment);
       return deliverCliAnalysisEvidence({
         ...delivery!,
         run: () => analyzeWebBundle(provider, parsed.data, { signal }),

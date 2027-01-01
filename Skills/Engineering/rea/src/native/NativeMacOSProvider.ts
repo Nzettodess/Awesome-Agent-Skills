@@ -6,10 +6,8 @@ import {
   nativeMachoSourceFailure,
   type NativeObservation,
   isNativeOperation,
-  isNonzeroUnsignedObservation,
   canonicalPath,
-  codeSignCaptureFailure,
-  codeSignArchitectures,
+  codeSignObservation,
   invocation,
   nativePlistObservation,
   parseEntitlements,
@@ -22,6 +20,7 @@ import {
   AnalysisCleanupLeaseGroup,
   ArtifactResourceScope,
   withArtifactTargetIdentity,
+  withMachoTargetSource,
 } from "../resources/index.js";
 import { MAX_NODE_TIMER_DELAY_MS } from "../domain/analysisResourceLimits.js";
 import { invariantViolation } from "../domain/internalInvariant.js";
@@ -81,11 +80,13 @@ import {
   AnalysisTargetFailureError,
   type AnalysisResourceConstraintError,
   cancelledBy,
+  isAborted,
 } from "../domain/analysisErrorCore.js";
 import {
   DEFAULT_NATIVE_COMMAND_TIMEOUT_MS,
   readNativeDeadline,
 } from "../domain/native/nativeDeadlines.js";
+import { ParseFailureError } from "../domain/parseFailure.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import {
@@ -93,7 +94,12 @@ import {
   resolvedAnalysisError,
 } from "../domain/analysisErrorBase.js";
 import { ownedJsonValueSchema, type JsonValue } from "../domain/jsonValue.js";
-import { machoKnownCodeSignSelector } from "../domain/apple/machoArchitectureSelection.js";
+import {
+  codeSignArchitectureForTarget,
+  codeSignSliceInventory,
+  reportedCodeSignArchitectures,
+  type CodeSignArchitecture,
+} from "./apple/CodeSignArchitectures.js";
 import {
   bundleExecutableProvenance,
   type BundleExecutableProvenance,
@@ -136,7 +142,6 @@ import {
 } from "./NativeMachoInspection.js";
 import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import { analysisErrorWithCancellation } from "../domain/analysisErrorCancellation.js";
-import { withNativeMachoSource } from "./NativeMachoSource.js";
 import { readMachoCommandNames } from "../domain/apple/machoCommandNames.js";
 import {
   assertSelectedMachoSlice,
@@ -151,6 +156,111 @@ import { sha256Hex } from "../kernel/sha256Hex.js";
 type SignatureRuntimeRootFactory = () => Promise<
   Pick<PrivateRuntimeRoot, "path" | "close">
 >;
+
+interface NativeSignatureReadContext {
+  readonly target: Extract<BinaryTarget, { kind: "executable" }>;
+  readonly signal: AbortSignal | undefined;
+  readonly timeoutMs: number;
+  readonly bundleProvenance: BundleExecutableProvenance | undefined;
+}
+
+type ReadCodeSign = (
+  ...flags: string[]
+) => Promise<ReturnType<typeof codeSignObservation>>;
+
+interface SignatureSliceStates {
+  readonly checked: string[];
+  readonly unsigned: string[];
+}
+
+const readSignatureDetails = async (
+  read: ReadCodeSign,
+  executablePaths: readonly string[],
+  {
+    inventory,
+    selectedArchitecture,
+    fallback,
+  }: {
+    readonly inventory: ReturnType<typeof codeSignSliceInventory> | undefined;
+    readonly selectedArchitecture: CodeSignArchitecture;
+    readonly fallback: readonly string[];
+  },
+) => {
+  const selector =
+    inventory === undefined ? [] : ["-a", selectedArchitecture.selector];
+  const display = await read(...selector, "--verbose=4");
+  if (!display.ok) return display;
+  const requirements = await read(...selector, "-r-");
+  if (!requirements.ok) return requirements;
+  const entitlements = await read(...selector, "--entitlements", ":-");
+  if (!entitlements.ok) return entitlements;
+  const { unsigned } = display.value;
+  const parsed = parseCodeSignature(
+    display.value.capture.stderr,
+    unsigned,
+    executablePaths,
+  );
+  const requirementText =
+    /designated\s*=>\s*(.+)$/mu.exec(requirements.value.capture.stdout)?.[1] ??
+    null;
+  const entitlementValue = parseEntitlements(entitlements.value.capture.stdout);
+  const limitations = [
+    ...parsed.limitations,
+    ...entitlementValue.limitations.map((note) => `Entitlements: ${note}`),
+    "Inspected a digest-verified Mach-O byte snapshot; filesystem-bound signing context and trust validation are not examined.",
+  ];
+  const { architectures, described } =
+    inventory === undefined
+      ? reportedCodeSignArchitectures(parsed.format, fallback)
+      : {
+          architectures: inventory.architectures,
+          described: selectedArchitecture.name,
+        };
+  const unknownSlices = inventory?.unknownSlices ?? false;
+  if (architectures.length > 1 || unknownSlices)
+    limitations.push(
+      `Partial signature coverage: signature identity, hashes, designated requirement, entitlements and runtime state describe the requested ${selectedArchitecture.name} architecture; other slices' metadata is not returned.`,
+    );
+  if (unknownSlices)
+    limitations.push(
+      "Some Mach-O slice identities cannot be mapped to a known codesign selector; their signature states are unknown.",
+    );
+  if (!unsigned && requirements.value.unsigned)
+    limitations.push(
+      "The designated requirement for the requested architecture is unavailable because codesign reported it unsigned.",
+    );
+  if (!unsigned && entitlements.value.unsigned)
+    limitations.push(
+      "The entitlements for the requested architecture are unavailable because codesign reported it unsigned.",
+    );
+
+  return ok({
+    fields: {
+      ...parsed,
+      designated_requirement: requirementText,
+      entitlements: entitlementValue.value,
+      carplay: entitlementValue.carplay,
+      limitations,
+    },
+    architectures,
+    described,
+    unknownSlices,
+  });
+};
+
+const inspectSignatureSliceStates = async (
+  architectures: readonly CodeSignArchitecture[],
+  read: ReadCodeSign,
+  states: SignatureSliceStates,
+): Promise<Result<void, AnalysisError>> => {
+  for (const { name, selector } of architectures) {
+    const slice = await read("-a", selector, "--verbose=4");
+    if (!slice.ok) return slice;
+    states.checked.push(name);
+    if (slice.value.unsigned) states.unsigned.push(name);
+  }
+  return ok(undefined);
+};
 
 interface NativePlistReadContext {
   readonly selection: NativePlistSelection;
@@ -172,7 +282,6 @@ interface NativePrivateOperand {
   readonly sourcePath: string;
 }
 
-/** Read-only semantic provider composed from Xcode command-line utilities. */
 export class NativeMacOSProvider implements AnalysisProvider {
   readonly #capabilities: readonly CapabilityDescriptor[];
   readonly #environment: NodeJS.ProcessEnv;
@@ -231,8 +340,6 @@ export class NativeMacOSProvider implements AnalysisProvider {
   }
 }
 
-// Encryption range mapping in every slice shares a sixteenth of the output
-// budget at the 256 projected bytes reserved per Mach-O command record.
 const MACHO_ENCRYPTION_MAPPING_RECORDS = Math.floor(
   NATIVE_COMMAND_OUTPUT_BUDGET_BYTES / 16 / 256,
 );
@@ -278,7 +385,7 @@ class NativeMacOSClient implements AnalysisClient {
           "Native provider client is closed",
         ),
       );
-    if (options?.signal?.aborted === true)
+    if (isAborted(options?.signal))
       return err(cancelledBy(operation, options.signal));
     if (operation === "health")
       return ok(createAnalysisExecution(null, IDENTITY));
@@ -393,6 +500,9 @@ class NativeMacOSClient implements AnalysisClient {
             createAnalysisExecution(observation.value.result, IDENTITY, {
               limitations: observation.value.limitations,
               locations: observation.value.locations,
+              ...(observation.value.subject === undefined
+                ? {}
+                : { subject: observation.value.subject }),
             }),
           )
         : err(resolvedAnalysisError(observation.error));
@@ -524,8 +634,6 @@ class NativeMacOSClient implements AnalysisClient {
     signal: AbortSignal | undefined,
     timeoutMs: number,
   ): Promise<Result<NativeObservation, AnalysisError>> {
-    // lipo reads only Mach-O; its refusal of a PE, ELF, or plist target is not
-    // a tool failure that a retry or `rea doctor` could repair.
     if (!isMachOFormat(this.target.format))
       return err(
         new AnalysisCapabilityUnavailableError(
@@ -536,7 +644,7 @@ class NativeMacOSClient implements AnalysisClient {
       );
     try {
       return await this.#machoResources.run(() =>
-        withNativeMachoSource(
+        withMachoTargetSource(
           this.target,
           this.#machoResources,
           signal,
@@ -605,7 +713,6 @@ class NativeMacOSClient implements AnalysisClient {
     const capture = await this.#run(
       "demangle_swift",
       "swift-demangle",
-      // `--` keeps symbols that begin with `-` from selecting demangler options.
       ["--compact", "--", ...symbols.data],
       { signal, timeoutMs },
     );
@@ -628,12 +735,8 @@ class NativeMacOSClient implements AnalysisClient {
     timeoutMs: number,
     bundleProvenance: BundleExecutableProvenance | undefined,
   ): Promise<Result<NativeObservation, AnalysisError>> {
-    // This provider's signature inspection covers Mach-O code signatures
-    // only. On another container, codesign's "not signed" verdict cannot
-    // see a format-level signature such as a xar pkg signature, so
-    // reporting it would claim unsigned for a layer that was never
-    // evaluated.
-    if (this.target.kind !== "executable" || !isMachOFormat(this.target.format))
+    const target = this.target;
+    if (target.kind !== "executable" || !isMachOFormat(target.format))
       return err(
         new AnalysisCapabilityUnavailableError(
           IDENTITY.id,
@@ -642,15 +745,15 @@ class NativeMacOSClient implements AnalysisClient {
         ),
       );
     const inspected = await withSignatureTarget(
-      this.target,
+      target,
       this.#signatureResources,
       (binding) =>
-        this.#inspectBoundSignature(
-          binding,
+        this.#inspectBoundSignature(binding, {
+          target,
           signal,
           timeoutMs,
           bundleProvenance,
-        ),
+        }),
       signal,
       this.privateRuntimeRootFactory,
     );
@@ -665,179 +768,67 @@ class NativeMacOSClient implements AnalysisClient {
 
   async #inspectBoundSignature(
     binding: SignatureTargetBinding,
-    signal: AbortSignal | undefined,
-    timeoutMs: number,
-    bundleProvenance: BundleExecutableProvenance | undefined,
+    { target, signal, timeoutMs, bundleProvenance }: NativeSignatureReadContext,
   ): Promise<Result<InspectSignature, AnalysisError>> {
-    const architecture =
-      this.target.kind === "executable" ? this.target.architecture : undefined;
-    if (architecture === undefined)
-      return err(
-        new AnalysisCapabilityUnavailableError(
-          IDENTITY.id,
-          "inspect_signature",
-          "No executable architecture is selected.",
-        ),
-      );
-    const target = this.target;
-    const slices =
-      target.format === "mach-o-universal" ? target.universalSlices : undefined;
-    const selectedIndex =
+    const inventory =
       target.format === "mach-o-universal"
-        ? (slices?.findIndex(
-            (slice) => slice.offset === target.universalSlice.offset,
-          ) ?? -1)
-        : -1;
-    if (target.format === "mach-o-universal" && selectedIndex < 0)
+        ? codeSignSliceInventory(
+            target.universalSlices,
+            target.universalSlice.offset,
+          )
+        : undefined;
+    const selected = inventory?.selected;
+    if (selected !== undefined && selected.status !== "selected")
       return err(
         new AnalysisCapabilityUnavailableError(
           IDENTITY.id,
           "inspect_signature",
-          "The selected Mach-O slice identity is unavailable for codesign.",
+          selected.status === "absent"
+            ? "The selected Mach-O slice identity is unavailable for codesign."
+            : "The selected Mach-O slice has no known codesign architecture selector.",
         ),
       );
     const selectedArchitecture =
-      slices === undefined || selectedIndex < 0
-        ? architecture === "x86"
-          ? "i386"
-          : architecture
-        : machoKnownCodeSignSelector(slices, selectedIndex);
-    if (selectedArchitecture === undefined)
-      return err(
-        new AnalysisCapabilityUnavailableError(
-          IDENTITY.id,
-          "inspect_signature",
-          "The selected Mach-O slice has no known codesign architecture selector.",
-        ),
-      );
-    // A thin Mach-O already identifies its only slice. Its admitted architecture
-    // is a CPU family, which is not necessarily a codesign subtype selector
-    // (for example arm64e). Only universal containers need a selector.
-    const selector =
-      this.target.format === "mach-o-universal"
-        ? ["-a", selectedArchitecture]
-        : [];
+      selected?.architecture ??
+      codeSignArchitectureForTarget(target.architecture);
     const executablePaths = [
       binding.snapshotPath,
       ...(await canonicalPath(binding.snapshotPath)),
     ];
-    const display = await this.#captureSignature(
-      binding,
-      ["-d", ...selector, "--verbose=4"],
-      signal,
-      timeoutMs,
-    );
-    if (!display.ok) return display;
-    const unsigned = isNonzeroUnsignedObservation(
-      display.value,
-      binding.snapshotPath,
-      executablePaths,
-    );
-    const displayFailure = codeSignCaptureFailure(
-      this.#signatureResources,
-      display.value,
-      binding.snapshotPath,
-      executablePaths,
-    );
-    if (displayFailure !== null) return err(displayFailure);
-    const requirements = await this.#captureSignature(
-      binding,
-      ["-d", ...selector, "-r-"],
-      signal,
-      timeoutMs,
-    );
-    if (!requirements.ok) return requirements;
-    const requirementsFailure = codeSignCaptureFailure(
-      this.#signatureResources,
-      requirements.value,
-      binding.snapshotPath,
-      executablePaths,
-    );
-    if (requirementsFailure !== null) return err(requirementsFailure);
-    const entitlements = await this.#captureSignature(
-      binding,
-      ["-d", ...selector, "--entitlements", ":-"],
-      signal,
-      timeoutMs,
-    );
-    if (!entitlements.ok) return entitlements;
-    const entitlementsFailure = codeSignCaptureFailure(
-      this.#signatureResources,
-      entitlements.value,
-      binding.snapshotPath,
-      executablePaths,
-    );
-    if (entitlementsFailure !== null) return err(entitlementsFailure);
-    // codesign echoes the resolved executable path in its diagnostics.
-    const parsed = parseCodeSignature(
-      display.value.stderr,
-      unsigned,
-      executablePaths,
-    );
-    // The requirement is printed to stdout; stderr echoes the path.
-    const requirementText =
-      /designated\s*=>\s*(.+)$/mu.exec(requirements.value.stdout)?.[1] ?? null;
-    // Entitlements XML is printed to stdout; stderr echoes the path.
-    const entitlementValue = parseEntitlements(entitlements.value.stdout);
-    const captures = [display.value, requirements.value, entitlements.value];
-    const limitations = [
-      ...parsed.limitations,
-      ...entitlementValue.limitations.map((note) => `Entitlements: ${note}`),
-      "Inspected a digest-verified Mach-O byte snapshot; filesystem-bound signing context and trust validation are not examined.",
-    ];
-    const { architectures, unknownSlices } = codeSignArchitectures(
-      parsed.format,
-      this.target,
-    );
-    if (architectures.length > 1 || unknownSlices)
-      limitations.push(
-        `Partial signature coverage: signature identity, hashes, designated requirement, entitlements and runtime state describe the requested ${selectedArchitecture} architecture; other slices' metadata is not returned.`,
+    const captures: NativeCommandCapture[] = [];
+    const read = async (...flags: string[]) => {
+      const result = await this.#captureSignature(
+        binding,
+        ["-d", ...flags],
+        signal,
+        timeoutMs,
       );
-    if (unknownSlices)
-      limitations.push(
-        "Some Mach-O slice identities cannot be mapped to a known codesign selector; their signature states are unknown.",
-      );
-    if (
-      !unsigned &&
-      isNonzeroUnsignedObservation(
-        requirements.value,
+      if (!result.ok) return result;
+      captures.push(result.value);
+      return codeSignObservation(
+        this.#signatureResources,
+        result.value,
         binding.snapshotPath,
         executablePaths,
-      )
-    )
-      limitations.push(
-        "The designated requirement for the requested architecture is unavailable because codesign reported it unsigned.",
       );
-    if (
-      !unsigned &&
-      isNonzeroUnsignedObservation(
-        entitlements.value,
-        binding.snapshotPath,
-        executablePaths,
-      )
-    )
-      limitations.push(
-        "The entitlements for the requested architecture are unavailable because codesign reported it unsigned.",
-      );
-    const states = { checked: [] as string[], unsigned: [] as string[] };
-    // A thin file's admitted architecture is a CPU family (arm64 for arm64e);
-    // codesign's display names the slice it described.
-    const described =
-      this.target.format === "mach-o-universal"
-        ? selectedArchitecture
-        : (/^Mach-O thin \(([^)\r\n]+)\)$/u.exec(parsed.format ?? "")?.[1] ??
-          null);
+    };
+    const details = await readSignatureDetails(read, executablePaths, {
+      inventory,
+      selectedArchitecture,
+      fallback: target.availableArchitectures,
+    });
+    if (!details.ok) return details;
+    const { fields, architectures, described, unknownSlices } = details.value;
+    const states: SignatureSliceStates = { checked: [], unsigned: [] };
     const observation = () =>
       inspectSignatureSchema.parse({
-        ...parsed,
+        ...fields,
         ...(bundleProvenance === undefined
           ? {}
           : { bundle_provenance: bundleProvenance }),
-        designated_requirement: requirementText,
-        entitlements: entitlementValue.value,
         slices: {
           described,
-          architectures,
+          architectures: architectures.map(({ name }) => name),
           unmapped: unknownSlices,
           checked: [...states.checked],
           unsigned: [...states.unsigned],
@@ -845,75 +836,28 @@ class NativeMacOSClient implements AnalysisClient {
         provenance: captures.map((capture) =>
           invocation(capture, binding.snapshotPath),
         ),
-        limitations,
       });
     if (architectures.length > 1) {
-      const slices = await this.#inspectSignatureSliceStates(
-        binding,
+      const slices = await inspectSignatureSliceStates(
         architectures,
-        executablePaths,
-        { captures, limitations, states },
-        signal,
-        timeoutMs,
+        read,
+        states,
       );
+      if (states.unsigned.length > 0)
+        fields.limitations.push(
+          `Unsigned Mach-O slices: ${states.unsigned.join(", ")}.`,
+        );
       if (!slices.ok) {
-        limitations.push(
+        fields.limitations.push(
           "Architecture-specific signature inspection did not complete; remaining slice signing states are unknown.",
         );
         return err(slices.error.retainPartialObservation(observation()));
       }
     }
-    const version = await verifySignatureTarget(this.target, binding, signal);
+    const version = await verifySignatureTarget(target, binding, signal);
     if (!version.ok)
       return err(version.error.retainPartialObservation(observation()));
     return ok(observation());
-  }
-
-  async #inspectSignatureSliceStates(
-    binding: SignatureTargetBinding,
-    architectures: readonly string[],
-    executablePaths: readonly string[],
-    observation: {
-      captures: NativeCommandCapture[];
-      limitations: string[];
-      /** Slices checked so far and those reported unsigned, kept when a later slice fails. */
-      states: { checked: string[]; unsigned: string[] };
-    },
-    signal: AbortSignal | undefined,
-    timeoutMs: number,
-  ): Promise<Result<void, AnalysisError>> {
-    const { captures, limitations, states } = observation;
-    let unsignedNote: number | undefined;
-    for (const architecture of architectures) {
-      const slice = await this.#captureSignature(
-        binding,
-        ["-d", "-a", architecture, "--verbose=4"],
-        signal,
-        timeoutMs,
-      );
-      if (!slice.ok) return slice;
-      captures.push(slice.value);
-      if (slice.value.exitCode === 0) {
-        states.checked.push(architecture);
-        continue;
-      }
-      const failure = codeSignCaptureFailure(
-        this.#signatureResources,
-        slice.value,
-        binding.snapshotPath,
-        executablePaths,
-      );
-      if (failure !== null) return err(failure);
-      states.checked.push(architecture);
-      states.unsigned.push(architecture);
-      if (unsignedNote === undefined) {
-        unsignedNote = limitations.length;
-        limitations.push("");
-      }
-      limitations[unsignedNote] =
-        `Unsigned Mach-O slices: ${states.unsigned.join(", ")}.`;
-    }
-    return ok(undefined);
   }
 
   async #captureSignature(
@@ -1067,7 +1011,6 @@ class NativeMacOSClient implements AnalysisClient {
         },
       );
     } catch (cause: unknown) {
-      // Producer failures stay opaque; only scope admission failures reach the file mapper.
       return err(nativeOutputFailure("inspect_plist", cause));
     }
   }
@@ -1106,7 +1049,10 @@ class NativeMacOSClient implements AnalysisClient {
   ): Result<NativeObservation, AnalysisError> {
     const parsed = parsePlistBinary(fileInput.bytes);
     if (!parsed.ok) {
-      if (parsed.error instanceof UnsupportedBinaryPlistUidError)
+      if (
+        parsed.error instanceof UnsupportedBinaryPlistUidError ||
+        parsed.error instanceof ParseFailureError
+      )
         return err(
           new AnalysisTargetFailureError(
             "inspect_plist",
@@ -1232,9 +1178,6 @@ class NativeMacOSClient implements AnalysisClient {
       { signal, acceptNonZero: true, timeoutMs },
     );
     if (!json.ok) return json;
-    // JSON cannot express data, dates, or non-finite reals; plutil rejects
-    // such plists, so decode its XML conversion instead. JSON also prints an
-    // integral <real> like an <integer>, so XML identifies unsafe number types.
     const jsonDecoded = json.value.exitCode === 0;
     const jsonAttempt = jsonDecoded
       ? readPlistJson(json.value.stdout)
@@ -1308,7 +1251,7 @@ class NativeMacOSClient implements AnalysisClient {
       basename(this.target.path),
     );
     const inspect = (privateOperand?: string) =>
-      withNativeMachoSource(
+      withMachoTargetSource(
         this.target,
         this.#machoResources,
         signal,
@@ -1333,7 +1276,6 @@ class NativeMacOSClient implements AnalysisClient {
                 },
               ),
             invocation: (capture) => invocation(capture, this.target.path),
-            // Encryption facts come from the same identity-bound descriptor.
             readEncryption: () =>
               readMachoEncryption(
                 (at, length) =>
@@ -1361,8 +1303,6 @@ class NativeMacOSClient implements AnalysisClient {
               ),
             readCommandNames: async (offset, size, selected) => {
               const length = size ?? source.bytes - offset;
-              // Binary strings can expand to hex and escaped JSON, and each
-              // record becomes several objects. Reserve room for those forms.
               const maximum = Math.floor(
                 NATIVE_COMMAND_OUTPUT_BUDGET_BYTES / 12,
               );
@@ -1442,7 +1382,7 @@ class NativeMacOSClient implements AnalysisClient {
   ): Promise<Result<NativeObservation, AnalysisError>> {
     try {
       return await this.#nativeOperandResources.run(async () => {
-        if (signal?.aborted) return err(cancelledBy(operation, signal));
+        if (isAborted(signal)) return err(cancelledBy(operation, signal));
         let root: Pick<PrivateRuntimeRoot, "path" | "close">;
         try {
           root = await (this.privateRuntimeRootFactory?.() ??
@@ -1472,7 +1412,7 @@ class NativeMacOSClient implements AnalysisClient {
         let result: Result<NativeObservation, AnalysisError>;
         try {
           const operand = await prepare(root.path);
-          result = signal?.aborted
+          result = isAborted(signal)
             ? err(cancelledBy(operation, signal))
             : await inspect(operand);
         } catch (cause: unknown) {
@@ -1488,7 +1428,7 @@ class NativeMacOSClient implements AnalysisClient {
         }
         const released = await this.#nativeOperandResources.release(owner);
         const partial =
-          result.ok && (released.kind === "failed" || signal?.aborted)
+          result.ok && (released.kind === "failed" || isAborted(signal))
             ? (operation === "inspect_macho"
                 ? inspectMachoSchema
                 : inspectPlistSchema
@@ -1506,7 +1446,7 @@ class NativeMacOSClient implements AnalysisClient {
           if (partial !== undefined) cleanup.retainPartialObservation(partial);
           new AnalysisCleanupLeaseGroup(cleanup, [released.lease]);
           const primary = result.ok
-            ? signal?.aborted
+            ? isAborted(signal)
               ? cancelledBy(operation, signal, {
                   partialObservation: partial,
                 })
@@ -1522,7 +1462,7 @@ class NativeMacOSClient implements AnalysisClient {
                 ),
           );
         }
-        if (signal?.aborted && result.ok)
+        if (isAborted(signal) && result.ok)
           return err(
             cancelledBy(operation, signal, {
               partialObservation: partial,
@@ -1557,7 +1497,6 @@ class NativeMacOSClient implements AnalysisClient {
         | undefined;
     },
   ): Promise<Result<NativeCommandCapture, AnalysisError>> {
-    // Commands borrow their enclosing operation's admission through finalization.
     const captured = await this.runner.run(tool, arguments_, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       timeoutMs: options.timeoutMs,

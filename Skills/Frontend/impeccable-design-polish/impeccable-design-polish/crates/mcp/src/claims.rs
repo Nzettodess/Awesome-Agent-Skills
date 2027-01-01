@@ -637,7 +637,7 @@ pub fn find(env: &HashMap<String, String>, cwd: &Path) -> Option<Place> {
     let hash = session_hash(harness.name, &session);
     let rebind = home.join("claims").join(format!("{hash}.json"));
     let earlier = read_private(&rebind).and_then(|r| r["name"].as_str().map(str::to_string));
-    let (project, branch) = impeccable_account::health::repo_key_and_branch(&cwd.display().to_string(), env).unwrap_or_default();
+    let (project, branch) = impeccable_account::repo::repo_key_and_branch(&cwd.display().to_string(), env).unwrap_or_default();
     Some(Place {
         harness: harness.name,
         session,
@@ -653,6 +653,19 @@ pub fn find(env: &HashMap<String, String>, cwd: &Path) -> Option<Place> {
 }
 #[cfg(not(unix))]
 pub fn find(_env: &HashMap<String, String>, _cwd: &Path) -> Option<Place> {
+    None
+}
+
+/// The current harness and its active Loop session UUID, when Loop's hook record matches this process.
+#[cfg(unix)]
+pub fn current_session(env: &HashMap<String, String>) -> Option<(&'static str, String)> {
+    let harness = this_harness(&crate::presence::snapshot())?;
+    let root = loop_root(env)?;
+    let session = harness_session(&root, &harness)?;
+    Some((harness.name, session))
+}
+#[cfg(not(unix))]
+pub fn current_session(_env: &HashMap<String, String>) -> Option<(&'static str, String)> {
     None
 }
 

@@ -26,6 +26,7 @@ import {
 } from "../../../src/domain/android/androidJniBindings.js";
 import { androidPartialObservationSchema } from "../../../src/domain/android/androidPartialObservation.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { phaseGate, settledCause } from "../../support/lifecycleHarness.js";
 import { ZIP_ZSTANDARD_WINDOW_CEILING } from "../../../src/resources/ZipArtifactReader.js";
 import {
   zstandardWindowFrameFixture,
@@ -77,7 +78,6 @@ const fixture = async (
       after.copy(bytes, at);
       changed++;
     }
-    // Only the independently authored local and central member-name fields.
     expect(changed).toBe(2);
   }
   await writeFile(snapshot, bytes);
@@ -264,7 +264,6 @@ it("completes the JNI inventory when the session member count admits every entry
 it("keeps the ZIP decoder window's recompression advice in the library failure", async () => {
   const directory = await createTestTempDirectory("rea-android-jni-zstd-");
   const snapshot = join(directory, "window.apk");
-  // Window descriptor 0x90 declares 256 MiB, above the ZIP reader's window.
   const { content, compressed } = zstandardWindowFrameFixture(0x90);
   const bytes = zstandardZipFixture(content, { compressed, name: LIBRARY });
   await writeFile(snapshot, bytes);
@@ -372,12 +371,10 @@ it("names the reader check when a selected library fails an integrity check", as
   try {
     const result = await read(source);
     const failure = result.libraries[0]?.failure;
-    // The reader refuses an entry whose metadata differs from what it produced.
     expect(failure).toMatchObject({
       kind: "integrity",
       integrity_check: "entry-metadata",
     });
-    // The checkpoint schema retains the check across Evidence boundaries.
     expect(
       androidJniLibraryCheckpointSchema.parse({
         scan_state: "completed",
@@ -385,8 +382,6 @@ it("names the reader check when a selected library fails an integrity check", as
         inventory: result.inventory,
       }).libraries[0]?.failure,
     ).toEqual(failure);
-    // An integrity failure without its check, or a check on another kind, is
-    // refused by the runtime schema and by its JSON Schema conversion.
     const library = result.libraries[0];
     const checkpoint = (failure: unknown) => ({
       scan_state: "completed",
@@ -414,7 +409,6 @@ it("names the reader check when a selected library fails an integrity check", as
 
 it("refuses an integrity read failure that names no check and releases the reader", async () => {
   const source = await fixture();
-  // Only the non-literal rebuild constructor can carry an explicit undefined check.
   const reason: ArtifactReaderFailureReason = "integrity";
   const open = vi.spyOn(ZipArtifactReader.prototype, "open").mockRejectedValue(
     new ArtifactReaderFailure(reason, "unnamed check", {
@@ -445,7 +439,7 @@ it("refuses an integrity read failure that names no check and releases the reade
   }
 });
 
-it("retains the live reader after failed close and gates the next read on its cleanup retry", async () => {
+it("retains the live reader through a failed close and a cancelled wait for its retry", async () => {
   const source = await fixture();
   const originalClose = ZipArtifactReader.prototype.close;
   const attempts: ZipArtifactReader[] = [];
@@ -501,8 +495,6 @@ it("retains the live reader after failed close and gates the next read on its cl
     const historical = structuredClone(checkpoint);
     const owner = attempts[0];
     if (owner === undefined) throw new Error("No retained ZIP reader owner");
-    // Close interception preceded the actual close: verify the real resource is
-    // still readable, rather than claiming a closed descriptor remains owned.
     const retainedPaths: string[] = [];
     for await (const entry of owner.entries()) retainedPaths.push(entry.path);
     expect(retainedPaths).toEqual([LIBRARY]);
@@ -514,7 +506,36 @@ it("retains the live reader after failed close and gates the next read on its cl
     expect(attempts.every((attempt) => attempt === owner)).toBe(true);
     expect(open).toHaveBeenCalledTimes(1);
     expect(source.resources.hasPending).toBe(true);
-    allowClose = true;
+    const retry = phaseGate<ZipArtifactReader>();
+    close.mockImplementationOnce(async function (this: ZipArtifactReader) {
+      await retry.hold(this);
+      await originalClose.call(this);
+    });
+    const controller = new AbortController();
+    const reason = { caller: "stop while cleanup is retained" };
+    const waiting = settledCause(read(source, {}, controller.signal));
+    try {
+      const retained = await retry.reached(waiting, "retained library close");
+      expect(retained).toBe(owner);
+      controller.abort(reason);
+      const outcome = await Promise.race([
+        waiting,
+        scheduler.yield().then(() => "still waiting" as const),
+      ]);
+      if (outcome === "still waiting")
+        throw new Error("JNI scan waited for retained library cleanup");
+      expect(outcome).toBeInstanceOf(ArtifactReaderFailure);
+      expect(outcome).toMatchObject({ reason: "cancelled", cause: reason });
+      expect(first.cleanupIncomplete).toBe(true);
+      expect(blocked.cleanupIncomplete).toBe(true);
+      expect(source.resources.hasPending).toBe(true);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.abort();
+      allowClose = true;
+      retry.release();
+      await waiting;
+    }
     const recovered = await read(source);
     expect(recovered.libraries).toEqual(
       expect.arrayContaining([

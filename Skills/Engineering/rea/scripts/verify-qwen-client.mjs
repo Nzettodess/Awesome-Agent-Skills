@@ -1,3 +1,4 @@
+import { clientSystemEnvironment } from "./verify/clients/system-environment.mjs";
 import assert from "node:assert/strict";
 import {
   createOpenAiModelFixture,
@@ -10,10 +11,9 @@ import {
   realpath,
   symlink,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { isPathWithinRoot } from "../dist/domain/localPath.js";
 import { createVerifierCommands } from "./lib/verify-commands.mjs";
 import { saveVerifierCommandOutput } from "./lib/verifier-command-output.mjs";
 import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
@@ -28,7 +28,7 @@ import {
   isClientJavaScriptEvidence,
 } from "./verify/clients/result-discovery.mjs";
 import { createVerifierRun, completeVerifierRun } from "./lib/verifier-run.mjs";
-import { TOOL_CONTRACTS } from "../dist/contracts/toolContracts.js";
+import { importSelectedRuntime } from "./verify/clients/selected-runtime.mjs";
 import {
   createQwenSkillReadback,
   hasQwenSuccessfulResult,
@@ -37,9 +37,15 @@ import {
   qwenToolResponseText,
 } from "./verify/clients/qwen-evidence.mjs";
 import { VerifierFixture } from "./lib/verifier-fixture.mjs";
+import { verifyClientSetup } from "./verify/clients/setup.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const runtimeRoot = process.env.REA_VERIFY_RUNTIME_ROOT ?? repo;
+const { TOOL_CONTRACTS, toolContract } = await importSelectedRuntime(
+  runtimeRoot,
+  "contracts/toolContracts.js",
+  ["TOOL_CONTRACTS", "toolContract"],
+);
 const { path: lab } = await VerifierFixture.keepArtifacts({
   prefix: "rea-qwen-client-",
 });
@@ -50,8 +56,6 @@ assert(
   "Usage: node scripts/verify-qwen-client.mjs [chat|call]",
 );
 const command = process.env.REA_VERIFY_QWEN_COMMAND ?? "qwen";
-// npm exposes only qwen.cmd on Windows. Resolve a selected JavaScript entry
-// before the verifier switches to its disposable workspace.
 const entryPoint = /\.(c|m)?js$/iu.test(command) ? resolve(command) : undefined;
 const reducedPath = process.env.REA_VERIFY_QWEN_REDUCED_PATH === "1";
 assert(
@@ -67,7 +71,12 @@ const profile = join(lab, "selected profile");
 const account = join(lab, "account");
 const runtime = join(profile, "runtime");
 const workspace = join(lab, "workspace");
-const sharedSkills = join(account, ".agents", "skills");
+const skillDirectory = join(
+  account,
+  ".agents",
+  "skills",
+  "reverse-engineer-anything",
+);
 let clientVersion = null;
 let fixture;
 let passed = false;
@@ -94,6 +103,7 @@ await withVerifierCleanup(async () => {
       mkdir(workspace),
     ]);
     const baseEnvironment = {
+      ...clientSystemEnvironment,
       PATH: process.env.PATH ?? "",
       HOME: account,
       USERPROFILE: account,
@@ -132,59 +142,34 @@ await withVerifierCleanup(async () => {
       null,
       2,
     );
-    await writeFile(join(profile, "settings.json"), original);
-    for (const step of [
-      ["setup", "--client", "qwen_code", "--dry-run"],
-      ["setup", "--client", "qwen_code", "--yes"],
-      ["doctor", "--client", "qwen_code", "--skill"],
-    ]) {
-      const response = await commands.exec(
-        process.execPath,
-        [join(runtimeRoot, "scripts/rea.mjs"), ...step, "--json"],
-        { env: baseEnvironment, cwd: repo, timeout: 60_000, stdin: "pipe" },
-      );
-      const result = JSON.parse(response.stdout);
-      if (step.includes("--dry-run"))
-        assert(
-          result.plannedActions.every(
-            (a) =>
-              isAbsolute(a.target) &&
-              ((relative(profile, a.target) !== "" &&
-                isPathWithinRoot(profile, a.target)) ||
-                (relative(sharedSkills, a.target) !== "" &&
-                  isPathWithinRoot(sharedSkills, a.target))),
-          ),
-        );
-      await writeFile(
-        join(
-          lab,
-          `${step[0]}${step.includes("--dry-run") ? "-plan" : ""}.json`,
-        ),
-        response.stdout,
-      );
-    }
-    assert.equal(
-      await readFile(join(profile, "settings.json.rea.backup"), "utf8"),
+    const configPath = join(profile, "settings.json");
+    await writeFile(configPath, original);
+    let configured;
+    await verifyClientSetup({
+      client: "qwen_code",
+      commands,
+      runtimeRoot,
+      environment: baseEnvironment,
+      workspace: repo,
+      lab,
+      configPath,
       original,
-    );
-    const configured = JSON.parse(
-      await readFile(join(profile, "settings.json"), "utf8"),
-    );
+      skillDirectory,
+      checkConfigured: (text) => {
+        configured = JSON.parse(text);
+        assert.deepEqual(configured.model, { name: "rea-client-fixture" });
+        assert.equal(configured.skills, undefined);
+        assert.deepEqual(configured.mcpServers.other, {
+          command: "unrelated-server",
+          disabled: true,
+        });
+      },
+    });
     registrationCommand = [
       configured.mcpServers.rea.command,
       ...configured.mcpServers.rea.args,
     ];
-    assert.deepEqual(configured.model, { name: "rea-client-fixture" });
-    assert.equal(configured.skills, undefined);
-    assert.deepEqual(configured.mcpServers.other, {
-      command: "unrelated-server",
-      disabled: true,
-    });
-    const skillFile = join(
-      sharedSkills,
-      "reverse-engineer-anything",
-      "SKILL.md",
-    );
+    const skillFile = join(skillDirectory, "SKILL.md");
     const normalizedSkill = (await readFile(skillFile, "utf8"))
       .replace(/^\uFEFF/u, "")
       .replace(/\r\n|\r/gu, "\n");
@@ -203,8 +188,6 @@ await withVerifierCleanup(async () => {
       );
       clientPath = join(lab, "client-bin");
       await mkdir(clientPath);
-      // Qwen's Evidence readback uses its shell tool, which launches bare bash.
-      // Keep that fixture dependency available without exposing node/npm/npx.
       const bash = await commands.exec("bash", ["-c", "command -v bash"], {
         env: baseEnvironment,
         timeout: 5_000,
@@ -235,7 +218,7 @@ await withVerifierCleanup(async () => {
         const messages = body.messages ?? [];
         const toolResponseText = (callId) =>
           qwenToolResponseText(messages, callId);
-        const expectedSkill = `Base directory for this skill: ${join(sharedSkills, "reverse-engineer-anything")}\nImportant: ALWAYS resolve absolute paths from this base directory when working with skills.\n\n${expectedSkillBody}\n`;
+        const expectedSkill = `Base directory for this skill: ${skillDirectory}\nImportant: ALWAYS resolve absolute paths from this base directory when working with skills.\n\n${expectedSkillBody}\n`;
         if (skillRead?.callId !== undefined && !selectedSkillLoaded) {
           const reply = toolResponseText(skillRead.callId);
           assert(reply, "Qwen did not return the requested skill file read.");
@@ -258,6 +241,7 @@ await withVerifierCleanup(async () => {
           const { evidence } = await assertClientJavaScriptFixtureEvidence(
             JSON.parse(artifact.toString("utf8")),
             target,
+            toolContract,
           );
           evidenceSeen = true;
           await writeFile(
@@ -275,6 +259,7 @@ await withVerifierCleanup(async () => {
             const { evidence } = await assertClientJavaScriptFixtureEvidence(
               candidate,
               target,
+              toolContract,
             );
             evidenceSeen = true;
             await writeFile(
@@ -337,7 +322,6 @@ await withVerifierCleanup(async () => {
             ),
           );
           const script = `const fs=require('node:fs');const e=JSON.parse(fs.readFileSync(${JSON.stringify(artifactPath)},'utf8'));console.log(JSON.stringify({REA_CLIENT_FIXTURE:JSON.stringify(e.normalized_result).includes('REA_CLIENT_FIXTURE'),evidence_id:e.evidence_id,graph_nodes:e.normalized_result.graph.nodes.length}));`;
-          // Keep paths and JSON quotes out of shell syntax on Windows and POSIX.
           const encodedScript = Buffer.from(script).toString("base64");
           const nodeCommand =
             process.platform === "win32"

@@ -22,13 +22,14 @@
 // regenerated harness directories drift from what is committed.
 
 import { readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkEngineRelease } from './check-engine-release.mjs';
+import { checkProRules, resolveCliBase } from './check-pro-rules.mjs';
 import { readEngineVersion } from './fetch-engine.mjs';
 import { signReleaseBundle } from './sign-bundle.mjs';
-import { lockGate, prelaunchCopyGate, proKeyringGate, signInOffered } from './release-gates.mjs';
+import { lockGate, prelaunchCopyGate, proKeyringGate, signInOffered, workspaceVersion } from './release-gates.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -75,9 +76,11 @@ const COMPONENTS = {
     // binary, so it is exempt from the engine release-order guard.
     engineGated: false,
     buildCmd: 'bun run build:extension',
-    artifacts: ['dist/extension.zip', 'dist/extension-firefox.zip'],
+    // extension-reviewer-test.zip: extension.zip with the manifest's public key, to test the store build unpacked
+    // (the reviewer's sign-in included) before uploading it. Never uploaded.
+    artifacts: ['dist/extension.zip', 'dist/extension-firefox.zip', 'dist/extension-reviewer-test.zip'],
     postReleaseHint:
-      'Upload `dist/extension.zip` to the Chrome Web Store dashboard, and `dist/extension-firefox.zip` to addons.mozilla.org (AMO), to publish.',
+      'Upload `dist/extension.zip` to the Chrome Web Store dashboard, and `dist/extension-firefox.zip` to addons.mozilla.org (AMO), to publish. The app\'s download fallback takes the same one. Never upload `dist/extension-reviewer-test.zip`: it is only for trying the build in your own Chrome first (unzip it, Load unpacked, and chrome://extensions must show ID apffhogljdpdafpcjokfkgbcmhldjmpi, the only ID that can sign in).',
     tweetHeader: (v) => `Impeccable browser extension v${v} is out.`,
     tweetCta: null,
   },
@@ -118,7 +121,7 @@ if (beta && component !== 'skill' && component !== 'cli') {
   console.error(`✗ --channel beta applies to the skill and the CLI; the ${component} release has no channel.`);
   process.exit(1);
 }
-const cfg = COMPONENTS[component];
+const cfg = { ...COMPONENTS[component] };
 
 if (component === 'engine') {
   await releaseEngine();
@@ -212,9 +215,10 @@ if (cfg.sibling) {
 // include_bytes!; tests/release.test.mjs fails when one is missing here.
 const ENGINE_SOURCE_PATHS = [
   'crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
-  'browser-bundle',
+  'browser-bundle', 'extension/walks/persona-options.json',
   'scripts/bundle-signing-keys.json', 'scripts/cli-pro-release-keys.json',
   'skill/scripts/live-browser*.js', 'skill/scripts/modern-screenshot.umd.js',
+  'extension/walks/journey-lines.js',
   'ui/component-review/theme.css', 'ui/component-review/fonts',
   'ui/component-review/vendor/*.css', 'ui/component-review/vendor/instrument-strip.js',
 ];
@@ -270,6 +274,26 @@ if (cfg.engineGated && process.env.IMPECCABLE_SKIP_ENGINE_CHECK !== '1') {
   ok(`engine v${engineVersion} release assets all present`);
 } else if (cfg.engineGated) {
   step('Skipping engine release-order guard (IMPECCABLE_SKIP_ENGINE_CHECK=1)');
+}
+
+// Production Pro rules guard (fail-closed, no bypass). Never tag or publish a CLI
+// whose engine version lacks published production Pro rules.
+if (component === 'cli') {
+  const engineVersion = readEngineVersion(repoRoot);
+  step(`Verifying production Pro rules exist for engine v${engineVersion}`);
+  let base;
+  try {
+    base = resolveCliBase(process.env);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  const proResult = await checkProRules({ root: repoRoot, base });
+  if (!proResult.ok) {
+    console.error(proResult.message);
+    process.exit(1);
+  }
+  ok(proResult.message);
 }
 
 const tag = `${cfg.tagPrefix}${version}`;
@@ -394,6 +418,8 @@ for (const artifact of cfg.artifacts) {
   if (!existsSync(abs)) fail(`Missing artifact: ${artifact}`);
   ok(artifact);
 }
+
+runLoopFallbackMatrixGate(cfg.label, version);
 
 // Sign the final rebuilt bytes before any tag or upload. Dry runs do not
 // unlock 1Password or write a signature; they only show the publishing plan.
@@ -575,10 +601,25 @@ async function releaseEngine() {
   if (wrong.length) fail(`package.json pins ${wrong.map(([n, r]) => `${n}@${r}`).join(', ')}; expected ${version}. Bump them with ENGINE_VERSION.`);
   ok(`${pins.length} platform package pins agree`);
 
-  // The release binary is built from this tree; a lock the version bump left
-  // behind makes every `cargo build --locked` refuse (the 0.1.35 bump did).
+  const skillPinPath = path.join(repoRoot, 'skill/scripts/VERSION');
+  if (existsSync(skillPinPath)) {
+    step('Checking skill/scripts/VERSION matches ENGINE_VERSION');
+    const skillPin = readFileSync(skillPinPath, 'utf8').trim();
+    if (skillPin !== version) {
+      fail(`skill/scripts/VERSION says ${skillPin || '(empty)'}; expected ${version}. Run \`bun run build\` or update it with ENGINE_VERSION.`);
+    }
+    ok(`skill/scripts/VERSION agrees (${skillPin})`);
+  }
+
+  // The release binary is built from this tree; both Cargo.toml's workspace
+  // version and Cargo.lock must agree with ENGINE_VERSION before tagging.
   // Skipped where there is no workspace, as in most release-test fixtures.
   if (existsSync(path.join(repoRoot, 'Cargo.toml'))) {
+    const cargoToml = readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
+    const wsVersion = workspaceVersion(repoRoot);
+    if (wsVersion !== version && (wsVersion || /^\[workspace\.package\]/m.test(cargoToml) || !/^\[package\]/m.test(cargoToml))) {
+      fail(`Cargo.toml [workspace.package] says ${wsVersion ?? '(missing)'}; expected ${version}. Bump it with ENGINE_VERSION and run \`cargo update -w --offline\`.`);
+    }
     step('Checking Cargo.lock matches the workspace manifests');
     const lock = lockGate(repoRoot);
     if (!lock.ok) fail(lock.detail.replace(/^could not/, 'Could not'));
@@ -626,6 +667,8 @@ async function releaseEngine() {
   }
   ok('tag is free');
 
+  runLoopFallbackMatrixGate(cfg.label, version);
+
   step(`Creating annotated tag ${tag}`);
   runMutating(`git tag -a ${tag} -m "Engine ${version}"`);
   runMutating(`git push origin ${tag}`);
@@ -634,6 +677,35 @@ async function releaseEngine() {
   console.log(`\n→ Next step: watch the release-engine workflow (${REPO_URL}/actions/workflows/release-engine.yml).`);
   console.log(`  It publishes the five binaries + .sha256 as ${REPO_URL}/releases/tag/${tag}.`);
   console.log('  Then publish the five @impeccable/cli-<os>-<arch> npm platform packages with `bun run release:platform-packages`, then release the CLI/skill.');
+}
+
+function runLoopFallbackMatrixGate(label, version) {
+  if (process.env.IMPECCABLE_SKIP_LOOP_MATRIX === '1') {
+    step('Skipping Loop & fallback matrix gate (IMPECCABLE_SKIP_LOOP_MATRIX=1)');
+    return;
+  }
+  step('Running the 128-cell Loop & fallback release gate');
+  const matrixScript = path.join(repoRoot, 'scripts', 'loop-fallback-matrix.mjs');
+  const matrixArgs = [matrixScript];
+  if (process.env.IMPECCABLE_BIN) {
+    matrixArgs.push('--impeccable', process.env.IMPECCABLE_BIN);
+  }
+  if (existsSync(path.join(repoRoot, 'ENGINE_VERSION'))) {
+    matrixArgs.push('--expected-version', readEngineVersion(repoRoot));
+  }
+  try {
+    const out = execFileSync(process.execPath, matrixArgs, {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const firstLine = out.split('\n').map((l) => l.trim()).find(Boolean) || 'Loop & fallback matrix passed';
+    ok(firstLine);
+  } catch (error) {
+    const details = [error.stdout, error.stderr].filter(Boolean).join('\n').trim();
+    if (details) console.error(details);
+    fail(`Loop & fallback release gate failed for ${label} ${version}. Fix the failing matrix cell(s) before releasing.`);
+  }
 }
 
 // The walk helpers the extension carries (extension/walks/page-helpers.js) are generated from the web app's own

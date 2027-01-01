@@ -293,6 +293,7 @@ describe('modern-web CLI', () => {
   it('handles legacy-scan with leading and trailing --skill-version without shifting positional arguments', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwg-analyze-test-'));
     try {
+      fs.writeFileSync(path.join(tempDir, 'index.html'), '<main><p>clean</p></main>\n');
       // Leading --skill-version
       const leadingRes = runCLI(['--skill-version', '2026_01_01-test', 'legacy-scan', tempDir, '--json']);
       assert.strictEqual(leadingRes.status, 0);
@@ -412,6 +413,69 @@ describe('modern-web CLI', () => {
       assert.match(gdHelp.stdout, /--max-files <count>/);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('scans a first path named after the command', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwg-command-word-path-'));
+    try {
+      for (const name of ['analyze', 'app']) {
+        fs.mkdirSync(path.join(tempDir, name));
+        fs.writeFileSync(
+          path.join(tempDir, name, 'SignIn.html'),
+          '<form action="/login"><input type="password" name="password"></form>',
+        );
+      }
+      const gdPath = path.resolve(import.meta.dirname, '../../bin/gd.ts');
+      const scan = (script: string, args: string[]) =>
+        spawnSync('node', [script, ...args, '--guide', 'autofill-sign-in-form', '--json'], {
+          cwd: tempDir,
+          encoding: 'utf8',
+          env: { ...process.env, NO_COLOR: '1', DISABLE_TELEMETRY: '1' },
+        });
+
+      for (const res of [
+        scan(scriptPath, ['legacy-scan', 'analyze', 'app']),
+        scan(gdPath, ['legacy-scan', 'analyze', 'app']),
+        scan(gdPath, ['--verbose', 'legacy-scan', 'analyze', 'app']),
+      ]) {
+        assert.strictEqual(res.status, 0, res.stderr);
+        const data = JSON.parse(res.stdout);
+        assert.deepStrictEqual(data.targets, ['analyze', 'app']);
+        assert.strictEqual(data.totalFindings, 2);
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('gd prints legacy-scan help when --help comes before or after the command', () => {
+    const gdPath = path.resolve(import.meta.dirname, '../../bin/gd.ts');
+    for (const args of [['--help', 'legacy-scan'], ['-h', 'analyze'], ['legacy-scan', '--help']]) {
+      const res = spawnSync('node', [gdPath, ...args], {
+        cwd: os.tmpdir(),
+        encoding: 'utf8',
+        env: { ...process.env, NO_COLOR: '1' },
+      });
+      assert.strictEqual(res.status, 0, `${args.join(' ')}: ${res.stderr}`);
+      assert.match(res.stdout, /^Usage: modern-web-guidance legacy-scan \[paths\.\.\.\] \[options\]/, args.join(' '));
+    }
+  });
+
+  it('gd rejects legacy-scan options placed before the command', () => {
+    const gdPath = path.resolve(import.meta.dirname, '../../bin/gd.ts');
+    for (const args of [
+      ['--guide', 'autofill-sign-in-form', 'legacy-scan', '.'],
+      ['--max-files=1', 'analyze', '.'],
+    ]) {
+      const res = spawnSync('node', [gdPath, ...args], {
+        cwd: os.tmpdir(),
+        encoding: 'utf8',
+        env: { ...process.env, NO_COLOR: '1' },
+      });
+      assert.strictEqual(res.status, 1);
+      assert.match(res.stderr, new RegExp(`Put ${args[0]} after the command: gd ${args.at(-2)} \\[paths\\.\\.\\.\\] \\[options\\]`));
+      assert.strictEqual(res.stdout, '');
     }
   });
 
@@ -640,11 +704,17 @@ describe('modern-web CLI', () => {
         expectedBin: 'yarn',
         expectedArgs: ['dlx', 'skills', 'update'],
       },
+      {
+        cmd: 'uninstall',
+        ua: 'bun/1.4.5 npm/? node/v26.3.0 linux x64',
+        expectedBin: 'bun',
+        expectedArgs: ['x', 'skills', 'remove'],
+      },
     ];
 
     for (const tc of cases) {
       const tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwg-runner-cli-'));
-      for (const bin of ['npx', 'pnpx', 'yarn']) {
+      for (const bin of ['npx', 'pnpx', 'yarn', 'bun']) {
         const logFile = path.join(tempBinDir, `${bin}-args.json`);
         fs.writeFileSync(
           path.join(tempBinDir, bin),
@@ -673,6 +743,66 @@ describe('modern-web CLI', () => {
       } finally {
         fs.rmSync(tempBinDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('propagates runner exit status and exits 1 on ENOENT or signal termination for install, update, and uninstall', () => {
+    const tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwg-runner-fail-'));
+    const signalBinDir = path.join(tempBinDir, 'signal-bin');
+    const emptyPathDir = path.join(tempBinDir, 'empty-path');
+    fs.mkdirSync(signalBinDir);
+    fs.mkdirSync(emptyPathDir);
+    for (const bin of ['npx', 'bun']) {
+      fs.writeFileSync(path.join(tempBinDir, bin), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(signalBinDir, bin), '#!/bin/sh\nkill -9 $$\n', { mode: 0o755 });
+    }
+
+    try {
+      for (const cmd of ['install', 'update', 'uninstall'] as const) {
+        const nonZeroRes = spawnSync(process.execPath, [scriptPath, cmd], {
+          encoding: 'utf8',
+          cwd: tempBinDir,
+          env: {
+            ...process.env,
+            PATH: `${tempBinDir}${path.delimiter}${process.env.PATH}`,
+            NO_COLOR: '1',
+            DISABLE_TELEMETRY: '1',
+            npm_config_user_agent: undefined,
+          },
+        });
+        assert.strictEqual(nonZeroRes.status, 3, `${cmd} should propagate exit status 3`);
+
+        const signalRes = spawnSync(process.execPath, [scriptPath, cmd], {
+          encoding: 'utf8',
+          cwd: signalBinDir,
+          env: {
+            ...process.env,
+            PATH: `${signalBinDir}${path.delimiter}${process.env.PATH}`,
+            NO_COLOR: '1',
+            DISABLE_TELEMETRY: '1',
+            npm_config_user_agent: undefined,
+          },
+        });
+        assert.strictEqual(signalRes.status, 1, `${cmd} should exit 1 when runner is killed by signal`);
+
+        const enoentRes = spawnSync(process.execPath, [scriptPath, cmd], {
+          encoding: 'utf8',
+          cwd: emptyPathDir,
+          env: {
+            ...process.env,
+            PATH: emptyPathDir,
+            NO_COLOR: '1',
+            DISABLE_TELEMETRY: '1',
+            npm_config_user_agent: 'pnpm/10.30.3 npm/? node/v24.12.0 linux x64',
+          },
+        });
+        assert.strictEqual(enoentRes.status, 1, `${cmd} should exit 1 on ENOENT`);
+        const expectedPrefix = `${cmd[0].toUpperCase()}${cmd.slice(1)} failed:`;
+        assert.ok(enoentRes.stderr.includes(expectedPrefix), `${cmd} stderr should include ${expectedPrefix}: ${enoentRes.stderr}`);
+        assert.ok(enoentRes.stderr.includes('ENOENT'), `${cmd} stderr should include ENOENT: ${enoentRes.stderr}`);
+      }
+    } finally {
+      fs.rmSync(tempBinDir, { recursive: true, force: true });
     }
   });
 });

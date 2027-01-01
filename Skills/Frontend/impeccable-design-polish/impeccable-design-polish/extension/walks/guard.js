@@ -19,8 +19,9 @@
 //     this extension opened for the walk, or, for a walk the person started from the popup on the tab they were on,
 //     that tab and no other (driver.js `adopt`). Only loopback addresses and the origins the hand-off allowed may be
 //     walked from a new tab; the person's own tab is walked on its own site, and refused before anything if it is ours.
-//   - wandering off on the person's own tab: another site is gone to only once the person says yes to it, and never
-//     to our own pages, this machine or a private network address (`askable`). Only a move soon after the walk's own
+//   - wandering off: another site is gone to only once the person says yes to it, on their own tab or in one the walk
+//     opened where its server said it may ask (`goes`; any other walk is refused it unasked), and never to our own
+//     pages, this machine or a private network address (`askable`). Only a move soon after the walk's own
 //     click or key is asked about, each site once and only so many; there the walk only looks (driver.js `mayGo`).
 //   - reaching our own account: our app, API and sign-in pages are refused in every build (`isOwnPage`), even when
 //     the hand-off allowed them or they are on this machine. The one exception is the person's own agent (agent.js)
@@ -35,9 +36,18 @@
 //     own press or key there (trusted, heard in the walk's world), so their own sign-in goes through and a page's
 //     timer does not (driver.js `holding`).
 //   - saving or sending files: a download the tab starts is cancelled and its file removed; a file picker never
-//     opens; a native dialog is dismissed. The one file a walk ever gives a page is a plain square drawn in code
+//     opens; a native dialog is dismissed, but for an alert and the confirm of a press the person said Yes to
+//     (driver.js `Page.javascriptDialogOpening`). The one file a walk ever gives a page is a plain square drawn in code
 //     (driver.js `upload`): the op says where, never which file.
-// And it fails closed: a walked tab seen anywhere it should not be loses the debugger at once, which ends the walk.
+// And it fails closed: a walked tab seen anywhere it should not be loses the debugger at once, which ends the walk;
+// network rules Chrome won't take end it too, with the last ones left up (net-hold.js); and no op acts until the guard
+// is back after a hand-back, a write window's change or a debugger that came back (driver.js `guardReady`).
+//
+// What it promises, in a word (Paul, Loop answer 01a2544b-953c-79b5-8984-0d5151588627): WRITES. While the walk drives,
+// nothing it causes writes anywhere but the exact origins it may write to, by any path: the page, a frame, a popup, a
+// worker. Reads are not held, by design: an off-site GET and a WebSocket go as they would without the walk. And it
+// covers the walk while it runs: once the walk ends (Stop, or done), the tab is the person's like any other, and its
+// page's own timers may still send what it holds to its own site (ruled 8 Dec, REN-3192).
 //
 // It knowingly does NOT defend
 //   - the walked site from the walk. The site is trusted to be walked as whoever is signed in to it: the persona
@@ -45,14 +55,21 @@
 //   - against a popup's first moments. Chrome gives an extension no way to hold a new tab before it loads (the
 //     debugger's auto-attach does not reach a popup; measured on Chrome 156). A popup is closed as soon as it has an
 //     address or starts to load, and a second after it exists at the latest, so the address it was opened on can be
-//     requested, with that site's cookies, and its page can begin to run before the tab is gone; while writes are
-//     closed, only to read (net-hold.js blocks a form posted into a new tab). The persona never sees or touches it. How much gets out in a person's Chrome is not measured: the test browser holds new tabs.
-//   - frames inside the page. An embedded frame may be on any origin, as on the open web; only the top-level
-//     document is held to the site. A frame Chrome runs in a process of its own (most frames on another site) is
-//     another debugger target, which the walk does not attach to: its reads are not held, nor its writes once writes
-//     are open (net-hold.js blocks them while closed, as it does a shared or service worker's). Nor is what a
-//     WebSocket sends.
-//   - a read that changes something: a GET is let through wherever it goes.
+//     requested, with that site's cookies, and its page can begin to run before the tab is gone: to read only, for its
+//     writes are blocked (net-hold.js: to the walk's own sites while writes are closed, to any other site whenever the
+//     walk drives, REN-3192). The persona never sees or touches it. How much gets out in a person's Chrome is not
+//     measured: the test browser holds new tabs.
+//   - frames inside the page reading where they like. An embedded frame may be on any origin, as on the open web; only
+//     the top-level document is held to the site. The persona's hand never reaches into a frame on another site, as its
+//     keys don't (driver.js `frameAt`). A frame Chrome runs in a process of its own (most frames on another
+//     site) is a debugger target of its own, which Chrome hands the walk waiting before it runs (`arm`, REN-3192): the
+//     same hold goes on it first, so its writes go only to the walk's own origins, held as the walk's are, and a sign-in
+//     page it goes to pauses the walk. Measured on Chrome for Testing 158: such a frame's POST, refused on its own
+//     session, never reached its server. Behind that, its writes, and those of any worker the walk's sites or a frame's
+//     site start, are blocked to anywhere but the walk's exact origins whenever the walk drives, write window and
+//     sign-in pause alike, and to those origins too while writes are closed (net-hold.js). At a sign-in pause, only what
+//     the tab's top document itself sends is let past, so a sign-in on another site can finish.
+//   - a read that changes something, or what a WebSocket sends: a GET goes wherever it goes (the promise is writes).
 //   - the instant a small download takes: the file can exist for a moment before it is removed.
 //   - our own outing page. It is the trust root: the extension asks the person nothing before it starts the walk that
 //     page hands over (handoff.js), so a script injected there could start one on the origins it names. To revisit
@@ -64,6 +81,8 @@
 // request, but lands the tab on Chrome's error page and cannot tell an origin from a port without one rule each.
 // `webNavigation` only hears of a navigation after the request has left. `Page.setDownloadBehavior` is refused to an
 // extension ("browser-level command"), hence `chrome.downloads`.
+
+import { BUILD } from '../shared/build.js';
 
 function refuse(message) {
   const err = new Error(message);
@@ -114,6 +133,7 @@ export function isLoopLiveOrigin(url) {
  * host. Plain `localhost` stays walkable: it is where a person's own app runs.
  */
 const OWN_HOSTS = [/^(.+\.)?impeccable\.reviews$/, /^.+\.impeccable\.style$/, /^(.+\.)?impeccable-staging\.style$/, /^(app|api)\.localhost$/];
+const DEV_LOCAL_HOSTS = /^(app|api)\.localhost$/;
 const OWN_PATHS = ['/app/oauth/authorize'];
 
 /**
@@ -167,23 +187,26 @@ function routed(pathname) {
 
 /**
  * Whether an address is one of our own app's pages that a walk never opens. `agent`: the person's own agent, for
- * which the staging app's other pages are not refused.
+ * which the staging app's other pages are not refused; in unpacked developer builds (`devHosts`), `app.localhost` and
+ * `api.localhost` are also reachable for the person's own agent (never in the store build, and never `/app/oauth/authorize`).
  */
-export function isOwnPage(url, agent = false) {
+export function isOwnPage(url, agent = false, devHosts = BUILD.devHosts) {
   let parsed;
   try { parsed = new URL(url); } catch { return false; }
   const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-  const path = parsed.pathname.replace(/\/+$/, '');
+  const route = routed(parsed.pathname);
+  if (route === null) return true;
+  const path = route.replace(/\/+$/, '');
   if (OWN_PATHS.some((own) => path === own || path.startsWith(`${own}/`))) return true;
+  if (agent && devHosts && DEV_LOCAL_HOSTS.test(host) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) return false;
   if (agent && host === STAGING_APP && parsed.protocol === 'https:' && !parsed.port) {
-    const route = routed(parsed.pathname);
-    return route === null || STAGING_REFUSED.some((refused) => refused.test(route));
+    return STAGING_REFUSED.some((refused) => refused.test(route));
   }
   return OWN_HOSTS.some((own) => own.test(host));
 }
 
 /**
- * Where a click grants another app access beyond the page: OAuth consent and app installs (REN-2053, the captain, 17
+ * Where a click grants another app access beyond the page: OAuth consent and app installs (REN-2053, 17
  * Nov). The person's own agent never opens them, even on a site it is allowed on; the person can, once they take the
  * tab. By path: GitHub's OAuth authorize and device code, its app installs and their settings, and Google's OAuth
  * consent (all of accounts.google.com is a sign-in page already, signin.js).
@@ -219,7 +242,9 @@ export function admit(url, allow = [], agent = false) {
   const origin = webOrigin(url);
   if (!origin) throw refuse('a journey opens http and https addresses only');
   if (isOwnPage(url, agent)) throw refuse(`a journey never opens ${origin}${new URL(url).pathname}`);
-  const listed = allow.filter((entry) => typeof entry === 'string' && webOrigin(entry) === entry);
+  // Never our own app's origins, though a hand-off lists them (cross-model read): the guard's own pages stay refused, and
+  // the network rules never let a write through to them. The person's own agent keeps the staging app it may use.
+  const listed = allow.filter((entry) => typeof entry === 'string' && webOrigin(entry) === entry && !isOwnPage(`${entry}/`, agent));
   if (!listed.includes(origin) && !isLoopback(new URL(url).hostname)) throw refuse(`${origin} is not on this machine and not on the journey's allow-list`);
   return { origin, allowed: [...new Set([origin, ...listed])] };
 }
@@ -233,19 +258,33 @@ function isPrivate(hostname) {
 }
 
 /**
- * Whether the person may be asked to let a walk of their own tab go to `url`: a web address on another origin, not
- * one of our own pages, and not on this machine or a private network (unless it is already allowed).
+ * Whether a host is near by any other name: a trailing dot, 0.0.0.0/8, 100.64/10, an IPv6 address under `::` (none, this
+ * machine, an IPv4 one inside), a name only a local network gives, or one of a single word.
  */
-export function askable(url, allowed) {
+function isNear(hostname) {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('[')) return host.startsWith('[::');
+  if (!host.includes('.') || /\.(local|test|lan|internal)$/.test(host)) return true;
+  const [a, b] = host.split('.').map(Number);
+  return isLoopback(host) || isPrivate(host) || (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && (a === 0 || (a === 100 && b >= 64 && b <= 127)));
+}
+
+/**
+ * Whether the person may be asked to let a walk go to `url`: a web address on another origin, not one of our own
+ * pages, and not on this machine or a private network (unless it is already allowed). `opened`: the walk is in a tab of
+ * its own, where no other way to name such a host is asked about either.
+ */
+export function askable(url, allowed, opened = false) {
   const origin = webOrigin(url);
   if (!origin || allowed.includes(origin) || isOwnPage(url)) return false;
   const { hostname } = new URL(url);
+  if (opened && isNear(hostname)) return false;
   return !isLoopback(hostname) && !isPrivate(hostname);
 }
 
 /**
- * What one Yes to another site lets the walk of the person's own tab do: at most this many sites besides the start,
- * and this many questions in all. A contract with the web app, which says the first to the persona.
+ * What one Yes to another site lets a walk do: at most this many sites besides the start, and this many questions in
+ * all. A contract with the web app, which says the first to the persona.
  */
 export const MAX_OTHER_SITES = 8;
 export const MAX_SITE_QUESTIONS = 12;
@@ -312,6 +351,16 @@ export function verdict(paused, mainFrame, allowed, writable = allowed, agent = 
   return writes ? 'refuse' : 'continue';
 }
 
+/**
+ * A Claude artifact is a frame on an address of its own, in Claude's page. When that address no longer knows the
+ * person (it answers 403), Claude's page posts it a fresh pass at `ARTIFACT_PASS`; refused, the frame loads over and
+ * over until the page says the artifact took too long (measured 1 Jan 2027). So that one way is open while a walk
+ * drives: from Claude's page itself, to that path, on an artifact's frame it holds.
+ */
+export const ARTIFACT_PAGE = 'https://claude.ai';
+export const ARTIFACT_PASS = '/_t';
+export const isArtifactHost = (host) => /^[a-z0-9-]+\.frame\.claudeusercontent\.com$/.test(host ?? '');
+
 /** Whether a held request only reads. */
 export const reads = (paused) => READS.includes(String(paused.request?.method ?? 'GET').toUpperCase());
 
@@ -325,7 +374,14 @@ export async function arm(send) {
   // Every request, not only documents: a write to another origin is caught as it is asked.
   await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
   await send('Page.setInterceptFileChooserDialog', { enabled: true });
+  // A frame Chrome runs in a process of its own comes to the walk as a target of its own, waiting before it runs, so
+  // the guard is on it first (driver.js `frameAttached`, REN-3192). A Chrome that won't hand them over walks nothing:
+  // the walk doesn't start, as for any part of the guard it can't put on (cross-model read).
+  await send('Target.setAutoAttach', FRAME_TARGETS);
 }
+
+/** Frames in a process of their own, and nothing else, held at their start until the guard is on them. */
+export const FRAME_TARGETS = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'iframe' }, { exclude: true }] };
 
 /**
  * Answers one held request, always: let through, or aborted. A request this cannot judge is aborted. `refused` hears

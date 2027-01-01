@@ -20,11 +20,12 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
+import { AgentTarget, DetectionResult, FileTrackingOptions, InstallOptions, Location, WriteResult } from './types';
 import { hasCodegraphServer, removeCodegraphServer, upsertCodegraphServer } from './json-config';
 import {
   configDirFromEnv,
   getStdioServerConfig,
+  writeWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -61,25 +62,21 @@ class KimiTarget implements AgentTarget {
     };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const notes = ['Start a new Kimi Code session: a server added mid-session only joins later ones.'];
-    if (loc === 'local') notes.push(`Kimi Code runs ${mcpJsonPath('local')} only in a trusted folder: trust this folder when Kimi Code asks.`);
-    return {
-      files: [
-        upsertCodegraphServer(mcpJsonPath(loc), getStdioServerConfig()),
-        upsertInstructionsEntry(instructionsPath(loc)),
-      ],
-      notes,
-    };
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      const notes = ['Start a new Kimi Code session: a server added mid-session only joins later ones.'];
+      if (loc === 'local') notes.push(`Kimi Code runs ${mcpJsonPath('local')} only in a trusted folder: trust this folder when Kimi Code asks.`);
+      files.push(upsertCodegraphServer(mcpJsonPath(loc), getStdioServerConfig()));
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      return notes;
+    });
   }
 
-  uninstall(loc: Location): WriteResult {
-    return {
-      files: [
-        removeCodegraphServer(mcpJsonPath(loc)),
-        removeInstructionsEntry(instructionsPath(loc)),
-      ],
-    };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      files.push(removeCodegraphServer(mcpJsonPath(loc)));
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
+    });
   }
 
   printConfig(loc: Location): string {

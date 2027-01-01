@@ -1,9 +1,8 @@
-import { DEFAULT_CATALOG_IDENTITY } from "../contracts/catalog/catalogIdentity.js";
 import { PRODUCT_IDENTITY } from "../identity.js";
+import { loadDefaultCatalogIdentity } from "../contracts/catalog/defaultCatalogIdentity.js";
 import { ok } from "../domain/result.js";
 import type { DoctorHost } from "./Doctor.js";
 
-/** Healthy recording host for focused doctor and projection tests. */
 export const createDoctorHostFixture = (
   overrides: Partial<DoctorHost> = {},
 ): DoctorHost => ({
@@ -35,16 +34,16 @@ export const createDoctorHostFixture = (
     }),
   brewHopperPath: () => Promise.resolve(undefined),
   manualHopperPaths: () => Promise.resolve([]),
-  installedSkillIdentity: () =>
-    Promise.resolve({
+  installedSkillIdentity: async () => {
+    return {
       version: PRODUCT_IDENTITY.skillVersion,
-      toolCount: DEFAULT_CATALOG_IDENTITY.counts.mcp_tools,
+      toolCount: (await loadDefaultCatalogIdentity()).counts.mcp_tools,
       canonical: true,
-    }),
+    };
+  },
   ...overrides,
 });
 
-/** The explicit scope's checks; an audit-wide report has none. */
 export const scopeChecksOf = <Check>(report: {
   readonly scope_checks?: readonly Check[];
 }): readonly Check[] => {

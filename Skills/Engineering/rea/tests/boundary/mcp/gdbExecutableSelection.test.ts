@@ -133,7 +133,6 @@ it.skipIf(process.platform === "win32")(
   },
 );
 
-/** The fake acknowledges only modeled MI operations, and never runs an inferior. */
 const fixture = async (
   mode: "load" | "refuse" | "wait",
   options: Pick<
@@ -190,12 +189,15 @@ process.stdin.on("data", chunk => {
     fs.appendFileSync(${JSON.stringify(requests)}, JSON.stringify(command) + "\\n");
     if (command === ${JSON.stringify(load)}) {
       if (${JSON.stringify(mode)} === "wait") {
-        const watcher = fs.watch(${JSON.stringify(root)}, () => {
+        const pending = setInterval(() => {
           if (!fs.existsSync(${JSON.stringify(release)})) return;
-          watcher.close();
-          process.stdout.write(token + "^done\\n");
-          fs.writeFileSync(${JSON.stringify(lateAck)}, "started");
-        });
+          clearInterval(pending);
+          process.stdout.write(token + "^done\\n", (error) => {
+            if (error) throw error;
+            fs.writeFileSync(${JSON.stringify(lateAck)}, "started");
+          });
+        }, 10);
+        pending.unref();
       }
       fs.writeFileSync(${JSON.stringify(arrived)}, "started");
       if (${JSON.stringify(mode)} !== "wait")
@@ -266,8 +268,6 @@ it.skipIf(process.platform === "win32")(
     expect(validate({ executable: f.executable, unexpected: true })).toBe(
       false,
     );
-    // Advertised patterns may widen; canonical admission must still refuse
-    // a relative path before any debugger operation is sent.
     const invalid = await f.client.callTool({
       name: "start_gdb_session",
       arguments: { executable: "relative-file" },

@@ -1,8 +1,10 @@
-"""Tests for pricing.py - Model pricing and cost calculations."""
+"""Tests for engines/pricing.py - Model pricing and cost calculations."""
 
 from unittest.mock import MagicMock, patch
 
-from reverse_api.pricing import (
+import pytest
+
+from reverse_api.engines.pricing import (
     _LITELLM_MODEL_MAP,
     MODEL_PRICING,
     _get_pricing_from_litellm,
@@ -18,6 +20,8 @@ class TestModelPricing:
         """All Claude models are in pricing."""
         assert "claude-sonnet-4-6" in MODEL_PRICING
         assert "claude-opus-4-6" in MODEL_PRICING
+        assert "claude-opus-5-6" in MODEL_PRICING
+        assert "claude-sonnet-5-6" in MODEL_PRICING
         assert "claude-haiku-4-5" in MODEL_PRICING
 
     def test_has_gemini_models(self):
@@ -76,14 +80,14 @@ class TestGetModelPricing:
 
     def test_unknown_model_no_litellm(self):
         """Returns None for unknown model when litellm not available."""
-        with patch("reverse_api.pricing._get_pricing_from_litellm", return_value=None):
+        with patch("reverse_api.engines.pricing._get_pricing_from_litellm", return_value=None):
             pricing = get_model_pricing("unknown-model-xyz")
             assert pricing is None
 
     def test_falls_back_to_litellm(self):
         """Falls back to litellm pricing when model not local."""
         mock_pricing = {"input": 1.0, "output": 2.0, "cache_creation": 0, "cache_read": 0, "reasoning": 2.0}
-        with patch("reverse_api.pricing._get_pricing_from_litellm", return_value=mock_pricing):
+        with patch("reverse_api.engines.pricing._get_pricing_from_litellm", return_value=mock_pricing):
             pricing = get_model_pricing("some-litellm-model")
             assert pricing == mock_pricing
 
@@ -178,6 +182,8 @@ class TestLitellmModelMap:
         """Map includes Claude model variations."""
         assert "claude-sonnet-4-6" in _LITELLM_MODEL_MAP
         assert "claude-opus-4-6" in _LITELLM_MODEL_MAP
+        assert "claude-opus-5-6" in _LITELLM_MODEL_MAP
+        assert "claude-sonnet-5-6" in _LITELLM_MODEL_MAP
         assert "claude-haiku-4-5" in _LITELLM_MODEL_MAP
 
     def test_map_has_gemini_models(self):
@@ -193,6 +199,11 @@ class TestLitellmModelMap:
 
 
 class TestCalculateCost:
+    def test_the_one_million_context_name_has_the_same_price(self):
+        tokens = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+        assert calculate_cost("claude-sonnet-5-6[1m]", **tokens) == calculate_cost("claude-sonnet-5-6", **tokens) == 12.0
+        assert get_model_pricing("claude-sonnet-5-6[1m]") == MODEL_PRICING["claude-sonnet-5-6"]
+
     """Test calculate_cost function."""
 
     def test_known_model_basic(self):
@@ -244,7 +255,7 @@ class TestCalculateCost:
 
     def test_unknown_model_falls_back_to_sonnet(self):
         """Unknown model uses Claude Sonnet 4.6 pricing."""
-        with patch("reverse_api.pricing._get_pricing_from_litellm", return_value=None):
+        with patch("reverse_api.engines.pricing._get_pricing_from_litellm", return_value=None):
             cost = calculate_cost(
                 model_id="unknown-model",
                 input_tokens=1_000_000,
@@ -269,7 +280,7 @@ class TestCalculateCost:
             "cache_read": 0.1,
             "reasoning": 2.0,
         }
-        with patch("reverse_api.pricing._get_pricing_from_litellm", return_value=litellm_pricing):
+        with patch("reverse_api.engines.pricing._get_pricing_from_litellm", return_value=litellm_pricing):
             cost = calculate_cost(
                 model_id="custom-litellm-model",
                 input_tokens=1_000_000,
@@ -292,3 +303,7 @@ class TestCalculateCost:
         sonnet_cost = calculate_cost("claude-sonnet-4-6", input_tokens=1_000_000, output_tokens=1_000_000)
         haiku_cost = calculate_cost("claude-haiku-4-5", input_tokens=1_000_000, output_tokens=1_000_000)
         assert haiku_cost < sonnet_cost
+
+
+def test_sonnet_5_5_cache_reads_cost_a_twentieth_of_input():
+    assert calculate_cost("claude-sonnet-5-5", cache_read_tokens=1_000_000) == pytest.approx(0.10)

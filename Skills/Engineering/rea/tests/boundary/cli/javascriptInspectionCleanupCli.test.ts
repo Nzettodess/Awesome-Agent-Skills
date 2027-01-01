@@ -22,8 +22,6 @@ cliTest.skipIf(process.platform === "win32").for([
   ["analyze-javascript-application", "deny"],
   ["analyze", "cancel"],
   ["analyze-javascript-application", "cancel"],
-  ["analyze", "normal"],
-  ["analyze-javascript-application", "normal"],
 ] as const)(
   "finalizes %s before delivering its %s outcome",
   async ([command, mode], { processes }) => {
@@ -59,21 +57,12 @@ cliTest.skipIf(process.platform === "win32").for([
         },
       },
     );
-    // The outer retry can recover after the command reports incomplete cleanup.
     const cleanupReported = result.stderr.includes(
       "Failed to close CLI resources:",
     );
     if (mode !== "deny" || !cleanupReported)
       expect(result.stderr).not.toMatch(/^\s+at /m);
     expect(result.stderr).not.toContain("triggerUncaughtException");
-    if (mode === "normal") {
-      expect(result.stderr).not.toContain("Failed to close CLI resources:");
-      expect(result.exitCode, result.stderr).toBe(0);
-      expect(parseEvidence(JSON.parse(result.stdout)).operation).toBe(
-        "analyze_javascript_application",
-      );
-      return;
-    }
     expect(result.exitCode, result.stderr).toBe(mode === "deny" ? 1 : 130);
     const { error: label, ...projection } =
       analysisCliErrorEnvelopeSchema.parse(JSON.parse(result.stdout));

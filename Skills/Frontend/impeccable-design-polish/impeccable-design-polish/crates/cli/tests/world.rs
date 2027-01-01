@@ -81,7 +81,9 @@ fn seeds_workspace_root_from_nested_cwd_and_context_reads_it() {
     let out = run(&env, &cwd, &["context"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("SEEDED_WORLD:"), "{}", text(&out.stdout));
-    std::fs::remove_dir_all(dir).unwrap();
+    // Detached background account/taste refresh children can briefly hold `dir`
+    // as their cwd on Windows right after `context` exits.
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn seeds_beside_fallback_product(folder: &str, env_override: bool) {
@@ -120,9 +122,9 @@ fn seeds_beside_fallback_product(folder: &str, env_override: bool) {
     assert!(!context_dir.join(".impeccable/design.json").exists());
     assert_eq!(std::fs::read_to_string(context_dir.join("PRODUCT.md")).unwrap(), product);
     if !context_dir.starts_with(&dir) {
-        std::fs::remove_dir_all(context_dir).unwrap();
+        let _ = std::fs::remove_dir_all(context_dir);
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -153,13 +155,13 @@ fn inherited_repository_product_refuses_workspace_seed() {
     assert!(message.contains("../.."), "{message}");
     assert!(message.contains("hide that PRODUCT.md"), "{message}");
     assert!(message.contains("every workspace"), "{message}");
-    assert!(message.contains("impeccable world kinpaku --print"), "{message}");
+    assert!(message.contains("impeccable@latest world kinpaku --print"), "{message}");
     assert_eq!(f.hits(SEED), 0);
     for folder in [&dir, &cwd] {
         assert!(!folder.join("DESIGN.md").exists());
         assert!(!folder.join(".impeccable").exists());
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -182,7 +184,7 @@ fn legacy_design_beside_fallback_product_blocks_seed() {
         assert!(!destination.join("DESIGN.md").exists());
         assert!(!dir.join(".impeccable").exists());
         assert_eq!(std::fs::read_to_string(destination.join("DESIGN.json")).unwrap(), "{}");
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -201,8 +203,8 @@ fn symlinked_docs_product_folder_is_refused() {
     assert!(!outside.join("DESIGN.md").exists());
     assert!(!outside.join(".impeccable").exists());
     assert!(!dir.join(".impeccable").exists());
-    std::fs::remove_dir_all(dir).unwrap();
-    std::fs::remove_dir_all(outside).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(outside);
 }
 
 #[test]
@@ -224,7 +226,7 @@ fn existing_workspace_sidecar_blocks_seed_from_nested_cwd() {
     assert_eq!(f.hits(SEED), 0);
     assert!(!cwd.join("DESIGN.md").exists());
     assert_eq!(std::fs::read_to_string(sidecar).unwrap(), "{}");
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -238,7 +240,7 @@ fn seeds_design_md_and_a_marked_sidecar_then_names_the_next_step() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "Kinpaku is now this project's design system.\nWrote DESIGN.md and .impeccable/design.json.\nNext: ask your agent for your next page, like /impeccable craft a pricing page. It builds in Kinpaku.\n"
+        "Kinpaku is now this project's design system.\nWrote DESIGN.md and .impeccable/design.json.\nNext: ask your agent for your next page, like /impeccable design a pricing page. It builds in Kinpaku.\n"
     );
     // The world line every later boot and roll settles on, added when the seed has none.
     assert_eq!(
@@ -264,7 +266,7 @@ fn an_existing_design_system_is_never_touched_and_print_hands_over_the_seed() {
         assert!(out.status.success());
         assert_eq!(
             text(&out.stdout),
-            format!("{existing} already exists, so nothing was written. To merge this world into it, run impeccable world kinpaku --print and fold its DESIGN.md into yours.\n")
+            format!("{existing} already exists, so nothing was written. To merge this world into it, run npx impeccable@latest world kinpaku --print and fold its DESIGN.md into yours. If running unattended with no question tool to confirm replacing {existing}, copy the previous file to DESIGN.md.before-world first and disclose it in the final report.\n")
         );
         assert_eq!(
             std::fs::read_to_string(dir.join(existing)).unwrap(),
@@ -280,7 +282,7 @@ fn an_existing_design_system_is_never_touched_and_print_hands_over_the_seed() {
     assert!(out.status.success());
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(printed["name"], "Kinpaku");
-    assert_eq!(printed["design_md"], "# Kinpaku\n\nGold leaf on lacquer.\n");
+    assert_eq!(printed["design_md"], "---\nworld: \"kinpaku\"\n---\n# Kinpaku\n\nGold leaf on lacquer.\n");
     assert_eq!(
         std::fs::read_to_string(dir.join("DESIGN.md")).unwrap(),
         "mine\n"
@@ -307,8 +309,8 @@ fn service_answers_map_to_one_actionable_line_each() {
     let (f, env) = signed_in("world-errors");
     let dir = project("errors");
     let cases = [
-        (403, r#"{"error":"insufficient_scope"}"#, "Using a world needs a fresh sign-in. Run `npx impeccable login`.\n"),
-        (403, r#"{"error":"forbidden","reason":"pro_required"}"#, "The world kinpaku needs Pro. See impeccable.style/pricing\n"),
+        (403, r#"{"error":"insufficient_scope"}"#, "Using a world needs a fresh sign-in. Run `npx impeccable@latest login`.\n"),
+        (403, r#"{"error":"forbidden","reason":"pro_required"}"#, "The world kinpaku comes with Impeccable Pro and Team: `npx impeccable@latest pro` says what they add.\n"),
         (404, r#"{"error":"not_found"}"#, "No world has the id kinpaku. Copy the id from the world in the Impeccable worlds catalog.\n"),
         (200, "<html>maintenance</html>", "Your Impeccable account sent a world this CLI can't read. Update the Impeccable CLI and try again.\n"),
         (200, r##"{"id":"other","name":"X","design_md":"# X","sidecar":{}}"##, "Your Impeccable account sent a world this CLI can't read. Update the Impeccable CLI and try again.\n"),
@@ -330,9 +332,10 @@ fn signed_out_and_bad_ids_never_reach_the_service() {
     let env = f.env("world-signed-out");
     let dir = project("signed-out");
     let out = run(&env, &dir, &["world", "kinpaku"]);
+    assert_eq!(out.status.code(), Some(4), "signed out exits 4, as journeys and whoami do");
     assert_eq!(
         text(&out.stderr),
-        "Using a world needs your Impeccable account. Run `npx impeccable login`.\n"
+        "Using a world needs your Impeccable account. Run `npx impeccable@latest login`.\n"
     );
     let out = run(&env, &dir, &["world", "../etc"]);
     assert_eq!(
